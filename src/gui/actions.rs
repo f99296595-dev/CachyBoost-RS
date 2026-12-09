@@ -1,0 +1,83 @@
+//! Strongly-typed UI actions and background worker messages.
+
+use crate::benchmarks::{BenchId, BenchResult};
+use crate::config::{ChartWindow, CornerStyle, Lang, SurfaceStyle, TempUnit};
+use crate::gaming::{GamingEcosystem, GamingMode, HudPreset};
+use crate::integrations::{SystemIntegrations, TunedProfile};
+use crate::system_tools::{MaintAction, SystemTopic};
+
+use super::state::{OverviewChartGroup, Page, ProcSortCol, SystemTab};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Nav(Page),
+    SelectTheme(&'static str),
+    SelectSurface(SurfaceStyle),
+    SelectCorner(CornerStyle),
+    ToggleDensity,
+    SelectLang(Lang),
+    SelectTempUnit(TempUnit),
+    SelectPollMs(u64),
+    ToggleSafeMode,
+    ToggleGroupProcs,
+    SortProcs(ProcSortCol),
+    SelectProcPid(i32),
+    FocusSearch,
+    ClearSearch,
+    ProcTerm,
+    ProcKill,
+    ProcRenice,
+    ProcCopyPid(i32),
+    CloseContextMenu,
+    // Performance & Integrations
+    ApplyTuned(TunedProfile),
+    SwitchScx(String),
+    SetDisplayMode(String, String),
+    LaunchLact,
+    RefreshIntegrations,
+    // Gaming Hub
+    ToggleGamingGamemode,
+    ToggleGamingMangohud,
+    ToggleGamingWayland,
+    SelectGamingHudPreset(HudPreset),
+    ApplyGamingMode(GamingMode),
+    CopyLaunchCmd,
+    WriteMangohudConf,
+    RefreshGaming,
+    // System (CachyOS / Arch)
+    SystemSubTab(SystemTab),
+    SystemRunTopic(SystemTopic),
+    SystemMaint(MaintAction),
+    SystemCleanCachePolkit,
+    SystemCopyMaintCmd,
+    // Benchmarks, Diagnostics & Export
+    RunBench(BenchId),
+    RunBenchAll,
+    CopyBenchResults,
+    ExportSpecCard,
+    ExportDiagReport,
+    // HUD, Chart Window, Process Freeze, Desktop Integration, Recording & Alerts
+    ToggleMiniHud,
+    MiniHudJump(Page),
+    SelectChartWindow(ChartWindow),
+    OverviewChartGroup(OverviewChartGroup),
+    TogglePauseProcs,
+    ToggleDesktopEntry,
+    ToggleRecording,
+    ToggleAlerts,
+    CycleTheme,
+    CycleSurface,
+    // Command Palette (Ctrl+K)
+    OpenPalette,
+    ClosePalette,
+    PaletteSelect(usize),
+}
+
+pub enum WorkerMsg {
+    Integrations(u64, SystemIntegrations),
+    Gaming(u64, GamingEcosystem),
+    SysOutput(u64, String),
+    BenchStep(BenchId),
+    Bench(BenchResult, bool), // (result, finished)
+    Toast(String, bool),      // (message, refresh_integrations)
+}

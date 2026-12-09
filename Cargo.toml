@@ -1,0 +1,58 @@
+[package]
+name = "cachyboost-rs"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.78"
+description = "Ultra-low-RAM native HiDPI Linux & Windows Performance Control Center in pure Rust"
+license = "MIT"
+keywords = ["linux", "windows", "cachyos", "monitor", "performance"]
+categories = ["os::linux-apis", "os::windows-apis", "gui", "command-line-utilities"]
+
+[dependencies]
+fontdue = "0.9"
+softbuffer = "0.4"
+tiny-skia = "0.11"
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+winit = { version = "0.30", default-features = false, features = ["wayland", "wayland-dlopen", "x11", "rwh_06"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Wdk_System_SystemInformation",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+overflow-checks = true
+
+# Keep full SIMD/AVX2 vectorization in rasterizer & font crates while preserving overflow checks in app code
+[profile.release.package."*"]
+overflow-checks = false

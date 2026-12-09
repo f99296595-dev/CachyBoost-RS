@@ -1,0 +1,616 @@
+//! Action dispatch and keyboard/shortcut handling for `GuiApp`.
+
+use std::thread;
+
+use winit::dpi::LogicalSize;
+use winit::event::KeyEvent;
+use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::{Key, NamedKey};
+use winit::window::WindowLevel;
+
+use crate::benchmarks::BenchId;
+use crate::desktop::{install_desktop_entry, is_desktop_installed, uninstall_desktop_entry};
+use crate::gaming::{build_launch_command, copy_to_clipboard, write_mangohud_preset};
+use crate::integrations::{apply_tuned_profile, launch_lact, set_display_mode, switch_scx};
+use crate::processes::{aggregate_by_app, group_members, lower_priority_pid, terminate_pid};
+use crate::recorder::{inspect_proc_detail, read_hwmon_sensors, TelemetryRecorder};
+use crate::system_tools::{build_spec_card, export_diagnostics_report, SystemTopic};
+use crate::theme::next_palette;
+
+use super::actions::{Action, WorkerMsg};
+use super::palette::{build_palette_items, filter_palette_items};
+use super::state::{Page, ProcSortCol, SystemTab};
+use super::GuiApp;
+
+impl GuiApp {
+    pub(super) fn handle_action(&mut self, action: Action) {
+        self.state.search_focused = false;
+        if !matches!(
+            action,
+            Action::ProcCopyPid(_) | Action::ProcTerm | Action::ProcKill | Action::ProcRenice
+        ) {
+            self.state.proc_ctx_menu = None;
+        }
+
+        match action {
+            Action::Nav(page) => self.navigate_to(page),
+            Action::SelectTheme(id) => {
+                self.cfg.theme = id.to_string();
+                self.cfg.save();
+            }
+            Action::SelectSurface(style) => {
+                self.cfg.surface_style = style;
+                self.cfg.save();
+            }
+            Action::SelectCorner(corner) => {
+                self.cfg.corner_style = corner;
+                self.cfg.save();
+            }
+            Action::ToggleDensity => {
+                self.cfg.compact_density = !self.cfg.compact_density;
+                self.cfg.save();
+            }
+            Action::SelectLang(lang) => {
+                self.cfg.lang = lang;
+                self.cfg.save();
+            }
+            Action::SelectTempUnit(unit) => {
+                self.cfg.temp_unit = unit;
+                self.cfg.save();
+                if self.state.page == Page::Diagnostics {
+                    self.state.hwmon_sensors = read_hwmon_sensors(unit);
+                }
+            }
+            Action::SelectPollMs(ms) => {
+                self.cfg.poll_ms = ms;
+                self.cfg.save();
+            }
+            Action::ToggleSafeMode => {
+                self.cfg.safe_mode = !self.cfg.safe_mode;
+                let msg = if self.cfg.safe_mode {
+                    self.cfg.tr("Safe Monitoring Mode enabled", "Безопасный режим включён")
+                } else {
+                    self.cfg.tr("Active controls unlocked for session", "Управление разблокировано на сессию")
+                };
+                self.set_toast(msg.into());
+            }
+            Action::ToggleGroupProcs => {
+                self.cfg.group_processes = !self.cfg.group_processes;
+                self.cfg.save();
+            }
+            Action::SortProcs(col) => {
+                if self.state.proc_sort_col == col {
+                    self.state.proc_sort_desc = !self.state.proc_sort_desc;
+                } else {
+                    self.state.proc_sort_col = col;
+                    self.state.proc_sort_desc = col != ProcSortCol::Name;
+                }
+            }
+            Action::SelectProcPid(pid) => {
+                self.state.selected_pid = Some(pid);
+                self.state.selected_proc_detail = inspect_proc_detail(pid);
+            }
+            Action::FocusSearch => self.state.search_focused = true,
+            Action::ClearSearch => {
+                self.state.search_query.clear();
+                self.state.proc_scroll = 0;
+            }
+            Action::CloseContextMenu => self.state.proc_ctx_menu = None,
+            Action::ProcCopyPid(pid) => {
+                self.state.proc_ctx_menu = None;
+                match copy_to_clipboard(&pid.to_string()) {
+                    Ok(()) => self.set_toast(format!("Copied PID {}", pid)),
+                    Err(e) => self.set_toast(e),
+                }
+            }
+            Action::ProcTerm | Action::ProcKill | Action::ProcRenice => {
+                self.handle_proc_signal(action);
+            }
+            // Performance & Integrations
+            Action::ApplyTuned(prof) => {
+                if self.cfg.safe_mode {
+                    return;
+                }
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let msg = apply_tuned_profile(prof).unwrap_or_else(|e| e);
+                    let _ = tx.send(WorkerMsg::Toast(msg, true));
+                });
+            }
+            Action::SwitchScx(sched) => {
+                if self.cfg.safe_mode {
+                    return;
+                }
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let msg = switch_scx(&sched).unwrap_or_else(|e| e);
+                    let _ = tx.send(WorkerMsg::Toast(msg, true));
+                });
+            }
+            Action::SetDisplayMode(output, mode_id) => {
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let msg = set_display_mode(&output, &mode_id).unwrap_or_else(|e| e);
+                    let _ = tx.send(WorkerMsg::Toast(msg, true));
+                });
+            }
+            Action::LaunchLact => {
+                launch_lact();
+                self.set_toast("Launched LACT".into());
+            }
+            Action::RefreshIntegrations => {
+                self.spawn_probe_integrations();
+                self.set_toast(self.cfg.tr("Refreshing status...", "Обновление статуса...").into());
+            }
+            // Gaming Hub
+            Action::ToggleGamingGamemode => self.state.gaming_gamemode = !self.state.gaming_gamemode,
+            Action::ToggleGamingMangohud => self.state.gaming_mangohud = !self.state.gaming_mangohud,
+            Action::ToggleGamingWayland => self.state.gaming_wayland = !self.state.gaming_wayland,
+            Action::SelectGamingHudPreset(p) => self.state.gaming_hud_preset = p,
+            Action::ApplyGamingMode(mode) => {
+                let (gm, mh, hud) = mode.settings();
+                self.state.gaming_gamemode = gm;
+                self.state.gaming_mangohud = mh;
+                self.state.gaming_hud_preset = hud;
+                self.set_toast(format!("Preset '{}' loaded", mode.id()));
+            }
+            Action::CopyLaunchCmd => {
+                let cmd = build_launch_command(
+                    self.state.gaming_gamemode,
+                    self.state.gaming_mangohud,
+                    self.state.gaming_hud_preset,
+                    self.state.gaming_wayland,
+                );
+                match copy_to_clipboard(&cmd) {
+                    Ok(()) => self.set_toast(
+                        self.cfg.tr("Launch options copied!", "Параметры запуска скопированы!").into(),
+                    ),
+                    Err(e) => self.set_toast(e),
+                }
+            }
+            Action::WriteMangohudConf => match write_mangohud_preset(self.state.gaming_hud_preset) {
+                Ok(m) => {
+                    self.gaming.mangohud_has_conf = true;
+                    self.set_toast(m);
+                }
+                Err(e) => self.set_toast(e),
+            },
+            Action::RefreshGaming => {
+                self.spawn_probe_gaming();
+                self.set_toast(
+                    self.cfg.tr("Scanning Steam & Gaming tools...", "Сканирование Steam и игр...").into(),
+                );
+            }
+            // System tools
+            Action::SystemSubTab(tab) => {
+                self.state.sys_tab = tab;
+                self.state.sys_scroll = 0;
+                self.state.sys_output.clear();
+                match tab {
+                    SystemTab::Startup => self.spawn_sys_topic(SystemTopic::Startup, true),
+                    SystemTab::Snapshots => self.spawn_sys_topic(SystemTopic::Snapshots, true),
+                    SystemTab::Updates | SystemTab::Maintenance => {
+                        if self.state.sys_busy {
+                            // Abandon previous tab's in-flight command so its output can't leak here.
+                            self.sys_gen += 1;
+                            self.state.sys_busy = false;
+                        }
+                    }
+                }
+            }
+            Action::SystemRunTopic(topic) => self.spawn_sys_topic(topic, false),
+            Action::SystemMaint(act) => {
+                self.state.sys_maint_action = act;
+                self.spawn_sys_topic(SystemTopic::Maintenance(act), false);
+            }
+            Action::SystemCleanCachePolkit => {
+                if !self.cfg.safe_mode {
+                    self.spawn_sys_topic(SystemTopic::CleanCachePolkit, false);
+                }
+            }
+            Action::SystemCopyMaintCmd => {
+                let cmd = self.state.sys_maint_action.copy_command();
+                match copy_to_clipboard(cmd) {
+                    Ok(()) => self.set_toast(format!("Copied: {}", cmd)),
+                    Err(e) => self.set_toast(e),
+                }
+            }
+            // Benchmarks & Exports
+            Action::RunBench(id) => self.run_single_bench(id),
+            Action::RunBenchAll => self.run_all_benchmarks(),
+            Action::CopyBenchResults => self.copy_bench_results(),
+            Action::SelectChartWindow(win) => {
+                self.cfg.chart_window = win;
+                self.cfg.save();
+            }
+            Action::TogglePauseProcs => self.state.proc_paused = !self.state.proc_paused,
+            Action::ToggleMiniHud => self.toggle_mini_hud(),
+            Action::MiniHudJump(target) => {
+                if self.state.mini_hud {
+                    self.toggle_mini_hud();
+                }
+                self.navigate_to(target);
+            }
+            Action::OverviewChartGroup(g) => self.state.overview_chart_group = g,
+            Action::ToggleRecording => self.toggle_recording(),
+            Action::ToggleAlerts => {
+                self.cfg.alerts_enabled = !self.cfg.alerts_enabled;
+                self.cfg.save();
+            }
+            Action::CycleTheme => {
+                let next = next_palette(&self.cfg.theme);
+                self.cfg.theme = next.id.to_string();
+                self.cfg.save();
+                self.set_toast(format!("Theme: {}", next.label));
+            }
+            Action::CycleSurface => {
+                let next = self.cfg.surface_style.next();
+                self.cfg.surface_style = next;
+                self.cfg.save();
+                self.set_toast(format!("Surface: {}", next.label()));
+            }
+            Action::ToggleDesktopEntry => {
+                let res = if self.state.desktop_installed {
+                    uninstall_desktop_entry()
+                } else {
+                    install_desktop_entry()
+                };
+                self.state.desktop_installed = is_desktop_installed();
+                self.set_toast(res.unwrap_or_else(|e| e));
+            }
+            Action::ExportSpecCard => {
+                let txt = build_spec_card(&self.frame, &self.cfg);
+                match copy_to_clipboard(&txt) {
+                    Ok(()) => self.set_toast(
+                        self.cfg
+                            .tr("Spec Card copied to clipboard!", "Spec Card скопирована в буфер!")
+                            .into(),
+                    ),
+                    Err(e) => self.set_toast(e),
+                }
+            }
+            Action::ExportDiagReport => match export_diagnostics_report(&self.frame, &self.cfg) {
+                Ok(p) => self.set_toast(format!("Saved {}", p.display())),
+                Err(e) => self.set_toast(e),
+            },
+            // Command Palette
+            Action::OpenPalette => {
+                if !self.integ_loaded {
+                    self.spawn_probe_integrations();
+                }
+                self.state.palette_open = true;
+            }
+            Action::ClosePalette => self.close_palette(),
+            Action::PaletteSelect(idx) => {
+                let all = build_palette_items(&self.cfg, &self.integ, self.state.desktop_installed);
+                let filtered = filter_palette_items(&all, &self.state.palette_query);
+                self.close_palette();
+                if let Some(it) = filtered.get(idx) {
+                    self.handle_action(it.action.clone());
+                }
+            }
+        }
+    }
+
+    fn navigate_to(&mut self, page: Page) {
+        self.state.page = page;
+        match page {
+            Page::Processes if self.procs.is_empty() => {
+                self.procs = self.proc_scanner.scan();
+            }
+            Page::Gpu | Page::Performance if !self.integ_loaded => {
+                self.spawn_probe_integrations();
+            }
+            Page::Gaming if !self.gaming_loaded => {
+                self.spawn_probe_gaming();
+            }
+            Page::System if self.state.sys_output.is_empty() && !self.state.sys_busy => {
+                self.spawn_sys_topic(SystemTopic::Startup, false);
+            }
+            Page::Diagnostics => {
+                self.state.hwmon_sensors = read_hwmon_sensors(self.cfg.temp_unit);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_proc_signal(&mut self, action: Action) {
+        self.state.proc_ctx_menu = None;
+        if self.cfg.safe_mode {
+            self.set_toast(
+                self.cfg
+                    .tr("Unlock Safe Mode first", "Сначала разблокируйте безопасный режим")
+                    .into(),
+            );
+            return;
+        }
+        let Some(pid) = self.state.selected_pid else { return };
+        let pool = if self.cfg.group_processes {
+            aggregate_by_app(&self.procs)
+        } else {
+            self.procs.clone()
+        };
+        let Some(entry) = pool.into_iter().find(|e| e.pid == pid) else {
+            return;
+        };
+        if entry.is_protected {
+            self.set_toast(format!("Protected system process: {} ({})", entry.name, entry.pid));
+            return;
+        }
+
+        // In "Group by App" mode, apply the action to every member of the group.
+        let members = group_members(&entry, &self.procs);
+        let total = members.len();
+        let mut ok = 0usize;
+        let mut last_msg = String::new();
+        for m in &members {
+            let res = match action {
+                Action::ProcTerm => terminate_pid(m, false),
+                Action::ProcKill => terminate_pid(m, true),
+                _ => lower_priority_pid(m, 5),
+            };
+            match res {
+                Ok(msg) => {
+                    ok += 1;
+                    last_msg = msg;
+                }
+                Err(msg) => last_msg = msg,
+            }
+        }
+        if total > 1 {
+            self.set_toast(format!("{}: {}/{} processes", entry.name, ok, total));
+        } else {
+            self.set_toast(last_msg);
+        }
+        self.procs = self.proc_scanner.scan();
+    }
+
+    fn run_single_bench(&mut self, id: BenchId) {
+        if self.state.bench_running.is_some() {
+            return;
+        }
+        self.state.bench_running = Some(id);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(WorkerMsg::Bench(id.run(), true));
+        });
+    }
+
+    fn run_all_benchmarks(&mut self) {
+        if self.state.bench_running.is_some() {
+            return;
+        }
+        self.state.bench_running = Some(BenchId::CpuSingle);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let last = BenchId::ALL.len() - 1;
+            for (i, id) in BenchId::ALL.iter().enumerate() {
+                if i > 0 {
+                    let _ = tx.send(WorkerMsg::BenchStep(*id));
+                }
+                let _ = tx.send(WorkerMsg::Bench(id.run(), i == last));
+            }
+        });
+    }
+
+    fn copy_bench_results(&mut self) {
+        let mut lines = vec![format!("=== CachyBoost-RS Benchmarks ({}) ===", self.frame.cpu.model)];
+        for id in BenchId::ALL {
+            if let Some(r) = self.state.bench_results.get(&id) {
+                lines.push(format!("{:<12} {:<24} ({})", id.key(), r.score, r.detail));
+            }
+        }
+        match copy_to_clipboard(&lines.join("\n")) {
+            Ok(()) => self.set_toast(
+                self.cfg
+                    .tr("Benchmark results copied!", "Результаты тестов скопированы!")
+                    .into(),
+            ),
+            Err(e) => self.set_toast(e),
+        }
+    }
+
+    fn toggle_mini_hud(&mut self) {
+        self.state.mini_hud = !self.state.mini_hud;
+        self.state.palette_open = false;
+        self.state.proc_ctx_menu = None;
+        self.last_hovered_hit = None;
+        if let Some(w) = &self.window {
+            if self.state.mini_hud {
+                w.set_decorations(false);
+                w.set_window_level(WindowLevel::AlwaysOnTop);
+                w.set_min_inner_size(Some(LogicalSize::new(380.0, 96.0)));
+                let _ = w.request_inner_size(LogicalSize::new(456.0, 108.0));
+            } else {
+                w.set_decorations(true);
+                w.set_window_level(WindowLevel::Normal);
+                w.set_min_inner_size(Some(LogicalSize::new(1020.0, 660.0)));
+                let _ = w.request_inner_size(LogicalSize::new(
+                    self.cfg.win_w as f64,
+                    self.cfg.win_h as f64,
+                ));
+            }
+            w.request_redraw();
+        }
+        crate::security::trim_heap();
+    }
+
+    fn toggle_recording(&mut self) {
+        if let Some(rec) = self.recorder.take() {
+            let (path, samples) = rec.stop();
+            self.state.recording_samples = None;
+            self.set_toast(format!("CSV saved ({}s): {}", samples, path.display()));
+            return;
+        }
+        match TelemetryRecorder::start_new() {
+            Ok(mut rec) => {
+                rec.push(&self.frame);
+                self.state.recording_samples = Some(rec.samples);
+                self.recorder = Some(rec);
+                self.set_toast(
+                    self.cfg
+                        .tr("CSV telemetry recording started", "Запись телеметрии в CSV запущена")
+                        .into(),
+                );
+            }
+            Err(e) => self.set_toast(e),
+        }
+    }
+
+    fn close_palette(&mut self) {
+        self.state.palette_open = false;
+        self.state.palette_query.clear();
+        self.state.palette_selected = 0;
+    }
+
+    pub(super) fn handle_keyboard(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
+        if self.modifiers.state().control_key() && self.handle_ctrl_shortcut(&event.logical_key) {
+            return;
+        }
+
+        if self.state.palette_open {
+            self.handle_palette_key(&event.logical_key);
+            self.request_redraw();
+            return;
+        }
+
+        if self.state.page == Page::Processes && self.state.search_focused {
+            self.handle_search_key(&event.logical_key);
+            self.request_redraw();
+            return;
+        }
+
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                if self.state.proc_ctx_menu.is_some() {
+                    self.state.proc_ctx_menu = None;
+                } else if self.state.mini_hud {
+                    self.toggle_mini_hud();
+                    return;
+                } else {
+                    event_loop.exit();
+                }
+            }
+            Key::Named(NamedKey::Space) if self.state.page == Page::Processes => {
+                self.handle_action(Action::TogglePauseProcs);
+            }
+            Key::Named(NamedKey::F5) => {
+                self.spawn_probe_integrations();
+                self.spawn_probe_gaming();
+                if self.state.page == Page::Processes {
+                    self.procs = self.proc_scanner.scan();
+                }
+                self.set_toast(self.cfg.tr("Refreshed!", "Обновлено!").into());
+            }
+            Key::Character(s) => {
+                let page = match s.as_str() {
+                    "1" => Page::Overview,
+                    "2" => Page::Cpu,
+                    "3" => Page::Gpu,
+                    "4" => Page::Memory,
+                    "5" => Page::Storage,
+                    "6" => Page::Processes,
+                    "7" => Page::Gaming,
+                    "8" => Page::Performance,
+                    "9" => Page::System,
+                    "0" => Page::Settings,
+                    _ => return,
+                };
+                self.handle_action(Action::Nav(page));
+            }
+            _ => return,
+        }
+        self.request_redraw();
+    }
+
+    fn handle_ctrl_shortcut(&mut self, key: &Key) -> bool {
+        let Key::Character(s) = key else {
+            return false;
+        };
+        if s.eq_ignore_ascii_case("k") || s == "л" {
+            if !self.state.mini_hud {
+                let act = if self.state.palette_open {
+                    Action::ClosePalette
+                } else {
+                    Action::OpenPalette
+                };
+                self.handle_action(act);
+                self.request_redraw();
+            }
+            return true;
+        }
+        if s.eq_ignore_ascii_case("h") || s == "р" {
+            self.handle_action(Action::ToggleMiniHud);
+            return true;
+        }
+        if s.eq_ignore_ascii_case("r") || s == "к" {
+            self.handle_action(Action::ToggleRecording);
+            self.request_redraw();
+            return true;
+        }
+        if s.eq_ignore_ascii_case("t") || s == "е" {
+            self.handle_action(Action::CycleTheme);
+            self.request_redraw();
+            return true;
+        }
+        if s.eq_ignore_ascii_case("g") || s == "п" {
+            self.handle_action(Action::CycleSurface);
+            self.request_redraw();
+            return true;
+        }
+        false
+    }
+
+    fn handle_palette_key(&mut self, key: &Key) {
+        let all = build_palette_items(&self.cfg, &self.integ, self.state.desktop_installed);
+        let filtered_len = filter_palette_items(&all, &self.state.palette_query).len();
+        match key {
+            Key::Named(NamedKey::Escape) => self.close_palette(),
+            Key::Named(NamedKey::ArrowDown) => {
+                if filtered_len > 0 {
+                    self.state.palette_selected =
+                        (self.state.palette_selected + 1).min(filtered_len - 1);
+                }
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                self.state.palette_selected = self.state.palette_selected.saturating_sub(1);
+            }
+            Key::Named(NamedKey::Enter) => {
+                let idx = self.state.palette_selected;
+                self.handle_action(Action::PaletteSelect(idx));
+            }
+            Key::Named(NamedKey::Backspace) => {
+                self.state.palette_query.pop();
+                self.state.palette_selected = 0;
+            }
+            Key::Character(s) => {
+                for ch in s.chars() {
+                    if !ch.is_control() && self.state.palette_query.chars().count() < 42 {
+                        self.state.palette_query.push(ch);
+                    }
+                }
+                self.state.palette_selected = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_search_key(&mut self, key: &Key) {
+        match key {
+            Key::Named(NamedKey::Backspace) => {
+                self.state.search_query.pop();
+                self.state.proc_scroll = 0;
+            }
+            Key::Named(NamedKey::Escape) => self.state.search_focused = false,
+            Key::Character(s) => {
+                for ch in s.chars() {
+                    if !ch.is_control() && self.state.search_query.chars().count() < 40 {
+                        self.state.search_query.push(ch);
+                    }
+                }
+                self.state.proc_scroll = 0;
+            }
+            _ => {}
+        }
+    }
+}

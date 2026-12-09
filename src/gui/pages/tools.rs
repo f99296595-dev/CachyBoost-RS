@@ -1,0 +1,387 @@
+//! Utility pages: Native Benchmarks, Diagnostics (+ live hwmon sensors), and Settings.
+
+use crate::benchmarks::BenchId;
+use crate::config::{ChartWindow, CornerStyle, Lang, SurfaceStyle, TempUnit};
+use crate::diagnostics::{run_diagnostics, Severity};
+use crate::theme::THEMES;
+
+use crate::gui::actions::Action;
+use crate::gui::canvas::{ButtonStyle, UiCanvas, UiRect};
+use crate::gui::state::{AppUiState, RenderCtx};
+
+pub fn render_benchmarks(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, ctx: &RenderCtx<'_>) {
+    let p = c.palette;
+    let lang = ctx.lang();
+    let gap = 14.0;
+
+    let bar = UiRect::new(area.x, area.y, area.w, 48.0);
+    c.draw_card(bar, false);
+    c.draw_text(
+        ctx.tr(
+            "Native compiled Rust benchmarks (zero interpreter overhead)",
+            "Нативные скомпилированные тесты на Rust (без Python-накладных)",
+        ),
+        bar.x + 16.0,
+        bar.y + 16.0,
+        13.0,
+        true,
+        p.text_primary,
+    );
+    c.draw_button(
+        UiRect::new(bar.x + bar.w - 356.0, bar.y + 9.0, 166.0, 30.0),
+        ctx.tr("Run All Suite", "Запустить все 4"),
+        ButtonStyle::primary_if(state.bench_running.is_none()),
+        Some(Action::RunBenchAll),
+    );
+    c.draw_button(
+        UiRect::new(bar.x + bar.w - 180.0, bar.y + 9.0, 166.0, 30.0),
+        ctx.tr("Copy Results", "Копировать итоги"),
+        ButtonStyle::normal_if(!state.bench_results.is_empty()),
+        Some(Action::CopyBenchResults),
+    );
+
+    let grid_y = area.y + 60.0;
+    let cw = (area.w - gap) * 0.5;
+    let ch = 175.0;
+
+    for (i, id) in BenchId::ALL.iter().enumerate() {
+        let x = area.x + (cw + gap) * (i % 2) as f32;
+        let y = grid_y + (ch + gap) * (i / 2) as f32;
+        let r = UiRect::new(x, y, cw, ch);
+        c.draw_card(r, false);
+        c.draw_text(id.title(lang), r.x + 16.0, r.y + 14.0, 15.0, true, p.text_primary);
+        c.draw_text_clipped(id.description(lang), (r.x + 16.0, r.y + 38.0), 12.0, false, p.text_muted, r.w - 32.0);
+
+        let running_this = state.bench_running == Some(*id);
+        if running_this {
+            c.draw_text(ctx.tr("Running...", "Выполняется..."), r.x + 16.0, r.y + 76.0, 22.0, true, p.status_warn);
+        } else if let Some(res) = state.bench_results.get(id) {
+            c.draw_text(&res.score, r.x + 16.0, r.y + 72.0, 24.0, true, p.accent_secondary);
+            c.draw_text_clipped(&res.detail, (r.x + 16.0, r.y + 105.0), 11.5, false, p.text_secondary, r.w - 32.0);
+        } else {
+            c.draw_text("—", r.x + 16.0, r.y + 74.0, 24.0, true, p.text_muted);
+        }
+
+        let btn_lbl = if running_this {
+            ctx.tr("Running...", "Идёт тест...")
+        } else {
+            ctx.tr("Run Benchmark", "Запустить тест")
+        };
+        c.draw_button(
+            UiRect::new(r.x + 16.0, r.y + r.h - 46.0, 148.0, 32.0),
+            btn_lbl,
+            ButtonStyle::primary_if(state.bench_running.is_none()),
+            Some(Action::RunBench(*id)),
+        );
+    }
+}
+
+pub fn render_diagnostics(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, ctx: &RenderCtx<'_>) {
+    let p = c.palette;
+    let gap = 12.0;
+
+    let bar = UiRect::new(area.x, area.y, area.w, 46.0);
+    c.draw_card(bar, false);
+    c.draw_text(
+        if cfg!(windows) {
+            ctx.tr("Real-Time Health Audit & System Sensors", "Диагностика системы и датчики Windows")
+        } else {
+            ctx.tr("Real-Time Health Audit & Live hwmon Sensors", "Диагностика системы и все датчики hwmon")
+        },
+        bar.x + 16.0,
+        bar.y + 15.0,
+        13.0,
+        true,
+        p.text_primary,
+    );
+    c.draw_button(
+        UiRect::new(bar.x + bar.w - 376.0, bar.y + 8.0, 174.0, 30.0),
+        ctx.tr("Copy Spec Card", "Копировать Spec Card"),
+        ButtonStyle::Normal,
+        Some(Action::ExportSpecCard),
+    );
+    c.draw_button(
+        UiRect::new(bar.x + bar.w - 192.0, bar.y + 8.0, 180.0, 30.0),
+        ctx.tr("Export Report (.txt)", "Экспорт отчёта (.txt)"),
+        ButtonStyle::Primary,
+        Some(Action::ExportDiagReport),
+    );
+
+    let body_y = area.y + 56.0;
+    let body_h = (area.y + area.h - body_y).max(200.0);
+    let left_w = area.w * 0.63;
+    let right_w = area.w - left_w - gap;
+
+    // Left: Health findings
+    let findings = run_diagnostics(ctx.frame, ctx.cfg);
+    let card_h = 68.0;
+    let mut y = body_y;
+    for item in findings {
+        if y + card_h > area.y + area.h + 4.0 {
+            break;
+        }
+        let r = UiRect::new(area.x, y, left_w, card_h);
+        c.draw_card(r, false);
+        let (lbl, col) = match item.severity {
+            Severity::Ok => ("OK", p.accent_secondary),
+            Severity::Warn => ("WARN", p.status_warn),
+            Severity::Crit => ("CRIT", p.status_crit),
+        };
+        let bw = c.draw_badge(r.x + 12.0, r.y + 12.0, lbl, col.with_alpha(38), col);
+        c.draw_text_clipped(&item.title, (r.x + 20.0 + bw, r.y + 14.0), 13.0, true, p.text_primary, r.w - bw - 165.0);
+        let sw = c.measure(&item.summary, 11.5, true);
+        c.draw_text(&item.summary, r.x + r.w - sw - 14.0, r.y + 14.0, 11.5, true, col);
+        c.draw_text_clipped(&item.recommendation, (r.x + 12.0, r.y + 42.0), 11.5, false, p.text_secondary, r.w - 24.0);
+        y += card_h + 9.0;
+    }
+
+    // Right: All live Linux hwmon sensors table
+    let scard = UiRect::new(area.x + left_w + gap, body_y, right_w, body_h);
+    c.draw_card(scard, false);
+    c.draw_text(
+        &format!(
+            "{} ({})",
+            if cfg!(windows) {
+                ctx.tr("System Sensors", "Датчики Windows")
+            } else {
+                ctx.tr("Hardware Sensors", "Датчики hwmon")
+            },
+            state.hwmon_sensors.len()
+        ),
+        scard.x + 14.0,
+        scard.y + 12.0,
+        13.5,
+        true,
+        p.text_primary,
+    );
+    let mut sy = scard.y + 40.0;
+    for (idx, s) in state.hwmon_sensors.iter().enumerate() {
+        if sy + 24.0 > scard.y + scard.h - 10.0 {
+            break;
+        }
+        if idx % 2 == 1 {
+            c.fill_rounded_rect(
+                UiRect::new(scard.x + 8.0, sy - 2.0, scard.w - 16.0, 23.0),
+                4.0,
+                p.bg_elevated.with_alpha(95),
+            );
+        }
+        let name = format!("{} · {}", s.chip, s.label);
+        c.draw_text_clipped(&name, (scard.x + 14.0, sy + 2.0), 11.5, false, p.text_secondary, scard.w - 106.0);
+        let vw = c.measure(&s.value, 11.5, true);
+        let val_col = if s.hot { p.status_warn } else { p.accent_secondary };
+        c.draw_text(&s.value, scard.x + scard.w - vw - 14.0, sy + 2.0, 11.5, true, val_col);
+        sy += 24.0;
+    }
+}
+
+pub fn render_settings(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, ctx: &RenderCtx<'_>) {
+    let p = c.palette;
+    let cfg = ctx.cfg;
+    let gap = 12.0;
+
+    // Appearance & Design card
+    let acard = UiRect::new(area.x, area.y, area.w, 378.0);
+    c.draw_card(acard, false);
+    c.draw_text("Appearance & Design", acard.x + 18.0, acard.y + 14.0, 16.0, true, p.text_primary);
+    c.draw_text(
+        ctx.tr(
+            "Customize color theme, surface finish (Liquid Glass), corner geometry & layout density",
+            "Выберите цветовую палитру, стиль поверхностей (Liquid Glass), геометрию углов и плотность",
+        ),
+        acard.x + 18.0,
+        acard.y + 38.0,
+        12.0,
+        false,
+        p.text_muted,
+    );
+
+    let cols = 4usize;
+    let sw_gap = 10.0;
+    let sw_w = (acard.w - 36.0 - sw_gap * 3.0) / cols as f32;
+    let sw_h = 88.0;
+    for (i, theme) in THEMES.iter().enumerate() {
+        let x = acard.x + 18.0 + (sw_w + sw_gap) * (i % cols) as f32;
+        let y = acard.y + 66.0 + (sw_h + sw_gap) * (i / cols) as f32;
+        let r = UiRect::new(x, y, sw_w, sw_h);
+        let active = cfg.theme == theme.id;
+        let hov = c.hovered(r);
+
+        c.fill_rounded_rect(r, 10.0, theme.bg_main);
+        c.fill_rounded_rect(UiRect::new(r.x + 6.0, r.y + 6.0, 26.0, 42.0), 5.0, theme.bg_sidebar);
+        c.fill_rounded_rect(UiRect::new(r.x + 38.0, r.y + 6.0, r.w - 44.0, 42.0), 5.0, theme.bg_card);
+        c.draw_circle(r.x + 52.0, r.y + 27.0, 7.0, theme.accent_primary);
+        c.draw_circle(r.x + 72.0, r.y + 27.0, 7.0, theme.accent_secondary);
+
+        c.draw_text_clipped(theme.label, (r.x + 10.0, r.y + 60.0), 12.0, true, theme.text_primary, r.w - 30.0);
+        if active {
+            c.draw_check(r.x + r.w - 24.0, r.y + 61.0, theme.accent_primary);
+        }
+        let border = if active {
+            p.accent_primary
+        } else if hov {
+            p.accent_secondary
+        } else {
+            theme.border
+        };
+        c.stroke_rounded_rect(r, 10.0, border, if active { 2.4 } else { 1.2 });
+        c.register_hit(r, Action::SelectTheme(theme.id));
+    }
+
+    let sy = acard.y + 266.0;
+    c.draw_text("Surface Style", acard.x + 18.0, sy, 12.5, true, p.text_secondary);
+    let mut sx = acard.x + 148.0;
+    for surface in SurfaceStyle::ALL {
+        c.draw_button(
+            UiRect::new(sx, sy - 6.0, 132.0, 32.0),
+            surface.label(),
+            ButtonStyle::toggle(cfg.surface_style == surface),
+            Some(Action::SelectSurface(surface)),
+        );
+        sx += 142.0;
+    }
+
+    let cy = acard.y + 318.0;
+    c.draw_text("Corner & Density", acard.x + 18.0, cy, 12.5, true, p.text_secondary);
+    c.draw_button(
+        UiRect::new(acard.x + 148.0, cy - 6.0, 132.0, 32.0),
+        "Rounded",
+        ButtonStyle::toggle(cfg.corner_style == CornerStyle::Rounded),
+        Some(Action::SelectCorner(CornerStyle::Rounded)),
+    );
+    c.draw_button(
+        UiRect::new(acard.x + 290.0, cy - 6.0, 132.0, 32.0),
+        "Sharp",
+        ButtonStyle::toggle(cfg.corner_style == CornerStyle::Sharp),
+        Some(Action::SelectCorner(CornerStyle::Sharp)),
+    );
+    c.draw_button(
+        UiRect::new(acard.x + 448.0, cy - 6.0, 150.0, 32.0),
+        if cfg.compact_density { "Density: Compact" } else { "Density: Standard" },
+        ButtonStyle::toggle(cfg.compact_density),
+        Some(Action::ToggleDensity),
+    );
+
+    // General preferences & desktop integration card
+    let gcard = UiRect::new(area.x, acard.y + acard.h + gap, area.w, 214.0);
+    c.draw_card(gcard, false);
+    c.draw_text(
+        if cfg!(windows) {
+            ctx.tr("General Preferences, Windows Integration & Export", "Общие настройки, интеграция Windows и экспорт")
+        } else {
+            ctx.tr("General Preferences, KDE Integration & Export", "Общие настройки, интеграция KDE и экспорт")
+        },
+        gcard.x + 18.0,
+        gcard.y + 14.0,
+        15.0,
+        true,
+        p.text_primary,
+    );
+
+    let ly = gcard.y + 52.0;
+    c.draw_text(ctx.tr("Language", "Язык"), gcard.x + 18.0, ly, 12.5, true, p.text_secondary);
+    c.draw_button(
+        UiRect::new(gcard.x + 148.0, ly - 6.0, 116.0, 30.0),
+        "Русский",
+        ButtonStyle::toggle(cfg.lang == Lang::Ru),
+        Some(Action::SelectLang(Lang::Ru)),
+    );
+    c.draw_button(
+        UiRect::new(gcard.x + 274.0, ly - 6.0, 116.0, 30.0),
+        "English",
+        ButtonStyle::toggle(cfg.lang == Lang::En),
+        Some(Action::SelectLang(Lang::En)),
+    );
+
+    let ty = gcard.y + 92.0;
+    c.draw_text(ctx.tr("Temperature", "Температура"), gcard.x + 18.0, ty, 12.5, true, p.text_secondary);
+    c.draw_button(
+        UiRect::new(gcard.x + 148.0, ty - 6.0, 80.0, 30.0),
+        "°C",
+        ButtonStyle::toggle(cfg.temp_unit == TempUnit::Celsius),
+        Some(Action::SelectTempUnit(TempUnit::Celsius)),
+    );
+    c.draw_button(
+        UiRect::new(gcard.x + 238.0, ty - 6.0, 80.0, 30.0),
+        "°F",
+        ButtonStyle::toggle(cfg.temp_unit == TempUnit::Fahrenheit),
+        Some(Action::SelectTempUnit(TempUnit::Fahrenheit)),
+    );
+
+    let py = gcard.y + 132.0;
+    c.draw_text(ctx.tr("Refresh Rate", "Интервал"), gcard.x + 18.0, py, 12.5, true, p.text_secondary);
+    for (i, (ms, lbl)) in [(500u64, "500 ms"), (1000, "1000 ms"), (2000, "2000 ms")].iter().enumerate() {
+        c.draw_button(
+            UiRect::new(gcard.x + 148.0 + i as f32 * 102.0, py - 6.0, 92.0, 30.0),
+            lbl,
+            ButtonStyle::toggle(cfg.poll_ms == *ms),
+            Some(Action::SelectPollMs(*ms)),
+        );
+    }
+
+    let wy = gcard.y + 172.0;
+    c.draw_text(ctx.tr("Chart Window", "Окно графиков"), gcard.x + 18.0, wy, 12.5, true, p.text_secondary);
+    for (i, win) in ChartWindow::ALL.iter().enumerate() {
+        c.draw_button(
+            UiRect::new(gcard.x + 148.0 + i as f32 * 88.0, wy - 6.0, 78.0, 30.0),
+            win.label(),
+            ButtonStyle::toggle(cfg.chart_window == *win),
+            Some(Action::SelectChartWindow(*win)),
+        );
+    }
+    let alerts_lbl = if cfg!(windows) {
+        if cfg.alerts_enabled {
+            ctx.tr("System Alerts: ON", "Уведомления: ВКЛ")
+        } else {
+            ctx.tr("System Alerts: OFF", "Уведомления: ВЫКЛ")
+        }
+    } else if cfg.alerts_enabled {
+        ctx.tr("KDE Alerts: ON", "Уведомления KDE: ВКЛ")
+    } else {
+        ctx.tr("KDE Alerts: OFF", "Уведомления KDE: ВЫКЛ")
+    };
+    c.draw_button(
+        UiRect::new(gcard.x + 422.0, wy - 6.0, 198.0, 30.0),
+        alerts_lbl,
+        ButtonStyle::toggle(cfg.alerts_enabled),
+        Some(Action::ToggleAlerts),
+    );
+
+    // Right column quick actions
+    let rx = gcard.x + gcard.w - 244.0;
+    let desk_lbl = if cfg!(windows) {
+        if state.desktop_installed {
+            ctx.tr("Start Menu Shortcut (Remove)", "Ярлык в Пуск (удалить)")
+        } else {
+            ctx.tr("Add to Start Menu", "Добавить в меню Пуск")
+        }
+    } else if state.desktop_installed {
+        ctx.tr("KDE Menu Icon Installed (Remove)", "Ярлык KDE установлен (удалить)")
+    } else {
+        ctx.tr("Add to KDE App Menu", "Добавить ярлык в меню KDE")
+    };
+    c.draw_button(
+        UiRect::new(rx, gcard.y + 46.0, 226.0, 32.0),
+        desk_lbl,
+        ButtonStyle::toggle(state.desktop_installed),
+        Some(Action::ToggleDesktopEntry),
+    );
+    c.draw_button(
+        UiRect::new(rx, gcard.y + 88.0, 226.0, 32.0),
+        ctx.tr("Floating Mini-HUD (Ctrl+H)", "Плавающий Mini-HUD (Ctrl+H)"),
+        ButtonStyle::Normal,
+        Some(Action::ToggleMiniHud),
+    );
+    c.draw_button(
+        UiRect::new(rx, gcard.y + 130.0, 226.0, 32.0),
+        ctx.tr("Copy Hardware Spec", "Копировать Spec Card"),
+        ButtonStyle::Primary,
+        Some(Action::ExportSpecCard),
+    );
+    c.draw_button(
+        UiRect::new(rx, gcard.y + 172.0, 226.0, 32.0),
+        "Ctrl+K Palette",
+        ButtonStyle::Normal,
+        Some(Action::OpenPalette),
+    );
+}

@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Build, Clippy & Security Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Install Linux system fonts for headless render tests
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y fonts-open-sans fonts-dejavu-core libxkbcommon-dev
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Unit & Security Tests
+        run: cargo test --release
+
+      - name: Release Build
+        run: cargo build --release
+
+      - name: Smoke Test (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ./target/release/cachyboost-rs --once
+          ./target/release/cachyboost-rs --screenshot /tmp/ci-smoke.png --page 0 --scale 1.0
+          test -s /tmp/ci-smoke.png
+
+      - name: Smoke Test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\target\release\cachyboost-rs.exe --once
+          .\target\release\cachyboost-rs.exe --screenshot "$env:TEMP\ci-smoke.png" --page 0 --scale 1.0
+          if (!(Test-Path "$env:TEMP\ci-smoke.png") -or (Get-Item "$env:TEMP\ci-smoke.png").Length -eq 0) {
+            throw "Windows smoke screenshot failed"
+          }

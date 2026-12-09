@@ -1,0 +1,23 @@
+# Rust build artifacts & local binaries
+/target/
+/dist/
+/cachyboost-rs
+/cachyboost-rs.exe
+*.zip
+*.tar.gz
+*.sha256
+**/*.rs.bk
+*.pdb
+
+# Local exports, telemetry logs & temporary files
+*.csv
+*.tmp
+cachyboost-rs-report*.txt
+cachyboost-rs-log-*.csv
+
+# OS / Editor files
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
