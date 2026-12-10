@@ -183,16 +183,50 @@ fn send_notification(title: &str, body: &str, urgency: &str) {
 }
 
 #[cfg(windows)]
-fn send_notification(_title: &str, _body: &str, urgency: &str) {
-    // Non-blocking audible system alert without blocking the GUI or spawning PowerShell.
-    let sound = if urgency == "critical" {
-        0x0000_0010u32 // MB_ICONHAND
-    } else {
-        0x0000_0030u32 // MB_ICONEXCLAMATION
-    };
-    unsafe {
-        let _ = windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(sound);
-    }
+fn send_notification(title: &str, body: &str, urgency: &str) {
+    // Non-blocking native Win32 Action Center balloon notification + gentle system chime.
+    let title = format!("CachyBoost-RS — {}", title);
+    let body = body.to_string();
+    let is_crit = urgency == "critical";
+
+    std::thread::spawn(move || {
+        use std::ffi::OsStr;
+        use std::mem::{size_of, zeroed};
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+
+        use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+        use windows_sys::Win32::UI::Shell::{
+            Shell_NotifyIconW, NIF_INFO, NIF_TIP, NIIF_ERROR, NIIF_WARNING, NIM_ADD, NIM_DELETE,
+            NOTIFYICONDATAW,
+        };
+
+        let copy_wide = |src: &str, dst: &mut [u16]| {
+            let max = dst.len().saturating_sub(1);
+            for (i, ch) in OsStr::new(src).encode_wide().take(max).enumerate() {
+                dst[i] = ch;
+            }
+        };
+
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = null_mut();
+            nid.uID = 0xCB01;
+            nid.uFlags = NIF_INFO | NIF_TIP;
+            nid.dwInfoFlags = if is_crit { NIIF_ERROR } else { NIIF_WARNING };
+            copy_wide("CachyBoost-RS", &mut nid.szTip);
+            copy_wide(&title, &mut nid.szInfoTitle);
+            copy_wide(&body, &mut nid.szInfo);
+
+            let shown = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+            let _ = MessageBeep(if is_crit { 0x0000_0010 } else { 0x0000_0030 });
+            if shown {
+                std::thread::sleep(Duration::from_secs(6));
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+        }
+    });
 }
 
 #[derive(Clone, Debug)]
@@ -255,14 +289,109 @@ pub fn read_hwmon_sensors(unit: TempUnit) -> Vec<SensorReading> {
 }
 
 #[cfg(windows)]
-pub fn read_hwmon_sensors(_unit: TempUnit) -> Vec<SensorReading> {
+pub fn read_hwmon_sensors(unit: TempUnit) -> Vec<SensorReading> {
     use std::mem::{size_of, zeroed};
-    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
     let mut out = Vec::new();
 
+    // 1. Live NVIDIA NVML hardware sensors (Temp, Clocks, Power W, Fan %, P-State)
+    if let Some(nv) = crate::telemetry::nvml::read_nvml_once() {
+        if let Some(t) = nv.temp_c {
+            out.push(SensorReading {
+                chip: "NVIDIA NVML".into(),
+                label: "GPU Temp".into(),
+                value: fmt_temp(Some(t), unit),
+                hot: t >= 80.0,
+            });
+        }
+        if let Some(c) = nv.core_mhz {
+            out.push(SensorReading {
+                chip: "NVIDIA NVML".into(),
+                label: "Core Clock".into(),
+                value: format!("{:.0} MHz", c),
+                hot: false,
+            });
+        }
+        if let Some(m) = nv.mem_mhz {
+            out.push(SensorReading {
+                chip: "NVIDIA NVML".into(),
+                label: "Mem Clock".into(),
+                value: format!("{:.0} MHz", m),
+                hot: false,
+            });
+        }
+        if let Some(w) = nv.power_w {
+            out.push(SensorReading {
+                chip: "NVIDIA NVML".into(),
+                label: "Board Power".into(),
+                value: format!("{:.1} W", w),
+                hot: false,
+            });
+        }
+        if let Some(f) = nv.fan_pct {
+            out.push(SensorReading {
+                chip: "NVIDIA NVML".into(),
+                label: "GPU Fan".into(),
+                value: format!("{}%", f),
+                hot: false,
+            });
+        }
+        if let Some(ps) = nv.pstate {
+            out.push(SensorReading {
+                chip: "NVIDIA NVML".into(),
+                label: "Perf State".into(),
+                value: format!("P{}", ps),
+                hot: false,
+            });
+        }
+    }
+
+    // 2. ACPI Thermal Zones via PDH
+    for (zone, temp_c) in crate::telemetry::windows::read_acpi_thermal_zones_once()
+        .into_iter()
+        .take(6)
+    {
+        let short_zone = zone.rsplit('\\').next().unwrap_or(&zone).to_string();
+        out.push(SensorReading {
+            chip: "ACPI Thermal".into(),
+            label: short_zone,
+            value: fmt_temp(Some(temp_c), unit),
+            hot: temp_c >= 80.0,
+        });
+    }
+
+    // 3. Battery & Power Telemetry
+    let pwr = crate::telemetry::windows::collect_power();
+    if pwr.has_battery {
+        if let Some(cap) = pwr.capacity_pct {
+            out.push(SensorReading {
+                chip: "ACPI Battery".into(),
+                label: pwr.status.clone(),
+                value: format!("{:.0}%", cap),
+                hot: cap <= 15.0,
+            });
+        }
+        if let Some(w) = pwr.power_w {
+            out.push(SensorReading {
+                chip: "ACPI Battery".into(),
+                label: "Power Draw".into(),
+                value: format!("{:.1} W", w),
+                hot: false,
+            });
+        }
+        if let (Some(now_wh), Some(full_wh)) = (pwr.energy_now_wh, pwr.energy_full_wh) {
+            out.push(SensorReading {
+                chip: "ACPI Battery".into(),
+                label: "Charge".into(),
+                value: format!("{:.1} / {:.1} Wh", now_wh, full_wh),
+                hot: false,
+            });
+        }
+    }
+
+    // 4. Win32 Memory & NT Kernel counters
     let mut ms: MEMORYSTATUSEX = unsafe { zeroed() };
     ms.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
@@ -295,25 +424,6 @@ pub fn read_hwmon_sensors(_unit: TempUnit) -> Vec<SensorReading> {
             value: pi.ProcessCount.to_string(),
             hot: false,
         });
-    }
-
-    let mut sps: SYSTEM_POWER_STATUS = unsafe { zeroed() };
-    if unsafe { GetSystemPowerStatus(&mut sps) } != 0 {
-        let ac = if sps.ACLineStatus == 1 { "Online" } else { "Battery" };
-        out.push(SensorReading {
-            chip: "ACPI Power".into(),
-            label: "AC Line".into(),
-            value: ac.into(),
-            hot: false,
-        });
-        if sps.BatteryLifePercent <= 100 {
-            out.push(SensorReading {
-                chip: "ACPI Power".into(),
-                label: "Battery".into(),
-                value: format!("{}%", sps.BatteryLifePercent),
-                hot: sps.BatteryLifePercent <= 15,
-            });
-        }
     }
 
     out.push(SensorReading {

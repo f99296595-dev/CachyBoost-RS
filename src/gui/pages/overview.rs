@@ -33,7 +33,15 @@ pub fn render(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, ctx: &Rend
         (
             "GPU",
             format!("{:.0}%", f.gpu.load_pct.unwrap_or(0.0)),
-            format!("{}  ·  {}", fmt_freq(f.gpu.core_mhz), fmt_temp(f.gpu.temp_c, cfg.temp_unit)),
+            if f.gpu.core_mhz.is_some() || f.gpu.temp_c.is_some() {
+                format!("{}  ·  {}", fmt_freq(f.gpu.core_mhz), fmt_temp(f.gpu.temp_c, cfg.temp_unit))
+            } else {
+                format!(
+                    "VRAM {} / {}",
+                    fmt_bytes(f.gpu.vram_used.unwrap_or(0)),
+                    fmt_bytes(f.gpu.vram_total.unwrap_or(0))
+                )
+            },
             if f.gpu.present { f.gpu.model.clone() } else { "N/A".into() },
             p.accent_secondary,
             Page::Gpu,
@@ -46,12 +54,22 @@ pub fn render(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, ctx: &Rend
                 .zram
                 .as_ref()
                 .map(|z| format!("ZRAM {} ({:.2}x)", z.algo, z.ratio))
-                .unwrap_or_else(|| format!("Swap {:.0}%", f.mem.swap_pct)),
+                .unwrap_or_else(|| {
+                    format!(
+                        "{} {:.0}%",
+                        if cfg!(windows) { "Pagefile" } else { "Swap" },
+                        f.mem.swap_pct
+                    )
+                }),
             p.accent_secondary,
             Page::Memory,
         ),
         (
-            ctx.tr("Storage (/)", "Накопитель (/)"),
+            if cfg!(windows) {
+                ctx.tr("Storage (C:)", "Накопитель (C:)")
+            } else {
+                ctx.tr("Storage (/)", "Накопитель (/)")
+            },
             format!("{:.1}%", f.storage.root_pct),
             format!(
                 "R {} · W {}",
@@ -95,8 +113,16 @@ pub fn render(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, ctx: &Rend
     let slot_w = gcard.w / 3.0;
     let radius = (slot_w * 0.28).clamp(38.0, 52.0);
     let cy = gcard.y + row2_h * 0.56;
-    let cpu_t = fmt_temp(f.cpu.temp_c, cfg.temp_unit);
-    let gpu_t = fmt_temp(f.gpu.temp_c, cfg.temp_unit);
+    let cpu_t = if f.cpu.temp_c.is_some() {
+        fmt_temp(f.cpu.temp_c, cfg.temp_unit)
+    } else {
+        fmt_freq(f.cpu.avg_freq_mhz)
+    };
+    let gpu_t = if f.gpu.temp_c.is_some() {
+        fmt_temp(f.gpu.temp_c, cfg.temp_unit)
+    } else {
+        fmt_bytes(f.gpu.vram_used.unwrap_or(0))
+    };
     let ram_u = fmt_bytes(f.mem.used);
 
     c.draw_arc_gauge(GaugeSpec {
@@ -295,6 +321,9 @@ fn format_battery_summary(f: &crate::telemetry::TelemetryFrame, lang: crate::con
 }
 
 fn format_profile_summary(f: &crate::telemetry::TelemetryFrame) -> String {
+    if cfg!(windows) {
+        return format!("{} · {}", f.system.active_profile, f.cpu.sched_ext);
+    }
     let epp_short = match f.cpu.epp.as_str() {
         "balance_performance" => "bal_perf",
         "balance_power" => "bal_pwr",

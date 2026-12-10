@@ -1,9 +1,9 @@
-//! Native Windows telemetry engine using direct Win32 / NT / PDH / IP Helper APIs.
+//! Native Windows telemetry engine using direct Win32 / NT / PDH / IP Helper / NVML / WLAN / Storage IOCTL APIs.
 //! Zero subprocesses in the hot path; <1 ms sweep on Windows 10 & Windows 11.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{c_void, OsStr};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
@@ -12,29 +12,45 @@ use std::time::{Duration, Instant};
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessorPerformanceInformation,
 };
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FreeLibrary, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME, HANDLE, HMODULE,
+    INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2, GetIpAddrTable, IF_TYPE_SOFTWARE_LOOPBACK, MIB_IF_TABLE2,
     MIB_IPADDRTABLE,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-use windows_sys::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
+use windows_sys::Win32::NetworkManagement::WiFi::{
+    wlan_interface_state_connected, wlan_intf_opcode_current_connection,
+    WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST,
 };
+use windows_sys::Win32::Storage::FileSystem::{
+    BusTypeAta, BusTypeAtapi, BusTypeNvme, BusTypeSas, BusTypeSata, BusTypeScsi, BusTypeUsb,
+    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW,
+    GetVolumeInformationW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::Ioctl::{
+    PropertyStandardQuery, StorageDeviceProperty, StorageDeviceSeekPenaltyProperty,
+    DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY,
+    STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
     PdhGetFormattedCounterValue, PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W,
     PDH_FMT_DOUBLE, PDH_FMT_LARGE,
 };
 use windows_sys::Win32::System::Power::{
-    CallNtPowerInformation, GetSystemPowerStatus, ProcessorInformation, SYSTEM_POWER_STATUS,
+    CallNtPowerInformation, GetSystemPowerStatus, ProcessorInformation, SystemBatteryState,
+    SYSTEM_BATTERY_STATE, SYSTEM_POWER_STATUS,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     GetPerformanceInfo, GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
 };
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
-    REG_QWORD, REG_SZ,
+    RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY,
+    HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, REG_DWORD, REG_QWORD, REG_SZ,
 };
 use windows_sys::Win32::System::SystemInformation::{
     GetLogicalProcessorInformationEx, GetSystemInfo, GetTickCount64, GlobalMemoryStatusEx,
@@ -43,6 +59,7 @@ use windows_sys::Win32::System::SystemInformation::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetSystemTimes};
 use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION;
+use windows_sys::Win32::System::IO::DeviceIoControl;
 
 use crate::ring_buffer::HistoryStore;
 
@@ -50,6 +67,7 @@ use super::models::{
     CoreSnapshot, CpuSnapshot, DiskInfo, GpuSnapshot, MemorySnapshot, NetworkSnapshot,
     PartitionInfo, PowerSnapshot, StorageSnapshot, SystemSnapshot, TelemetryFrame,
 };
+use super::nvml::NvmlClient;
 use super::push_history;
 
 const DRIVE_REMOVABLE: u32 = 2;
@@ -66,13 +84,145 @@ struct ProcessorPowerInformation {
     current_idle_state: u32,
 }
 
+// ── Dynamic WLAN (`wlanapi.dll`) client (zero static DLL dependency) ─────────
+
+type FnWlanOpenHandle = unsafe extern "system" fn(u32, *const c_void, *mut u32, *mut HANDLE) -> u32;
+type FnWlanCloseHandle = unsafe extern "system" fn(HANDLE, *const c_void) -> u32;
+type FnWlanEnumInterfaces =
+    unsafe extern "system" fn(HANDLE, *const c_void, *mut *mut WLAN_INTERFACE_INFO_LIST) -> u32;
+type FnWlanQueryInterface = unsafe extern "system" fn(
+    HANDLE,
+    *const windows_sys::core::GUID,
+    i32,
+    *const c_void,
+    *mut u32,
+    *mut *mut c_void,
+    *mut i32,
+) -> u32;
+type FnWlanFreeMemory = unsafe extern "system" fn(*mut c_void);
+
+struct WlanClient {
+    lib: HMODULE,
+    handle: HANDLE,
+    fn_close: FnWlanCloseHandle,
+    fn_enum: FnWlanEnumInterfaces,
+    fn_query: FnWlanQueryInterface,
+    fn_free: FnWlanFreeMemory,
+}
+
+unsafe impl Send for WlanClient {}
+
+impl Drop for WlanClient {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                let _ = (self.fn_close)(self.handle, null());
+            }
+        }
+        if !self.lib.is_null() {
+            unsafe {
+                FreeLibrary(self.lib);
+            }
+        }
+    }
+}
+
+impl WlanClient {
+    fn try_load() -> Option<Self> {
+        let wide = to_wide("wlanapi.dll");
+        let lib = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if lib.is_null() {
+            return None;
+        }
+        unsafe {
+            let open: Option<FnWlanOpenHandle> = load_sym(lib, b"WlanOpenHandle\0");
+            let close: Option<FnWlanCloseHandle> = load_sym(lib, b"WlanCloseHandle\0");
+            let enum_if: Option<FnWlanEnumInterfaces> = load_sym(lib, b"WlanEnumInterfaces\0");
+            let query_if: Option<FnWlanQueryInterface> = load_sym(lib, b"WlanQueryInterface\0");
+            let free_mem: Option<FnWlanFreeMemory> = load_sym(lib, b"WlanFreeMemory\0");
+            let (Some(fn_open), Some(fn_close), Some(fn_enum), Some(fn_query), Some(fn_free)) =
+                (open, close, enum_if, query_if, free_mem)
+            else {
+                FreeLibrary(lib);
+                return None;
+            };
+            let mut neg = 0u32;
+            let mut handle: HANDLE = null_mut();
+            if fn_open(2, null(), &mut neg, &mut handle) != 0 || handle.is_null() {
+                FreeLibrary(lib);
+                return None;
+            }
+            Some(Self {
+                lib,
+                handle,
+                fn_close,
+                fn_enum,
+                fn_query,
+                fn_free,
+            })
+        }
+    }
+
+    fn read_signal_dbm(&self) -> Option<f32> {
+        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = null_mut();
+        if unsafe { (self.fn_enum)(self.handle, null(), &mut list_ptr) } != 0 || list_ptr.is_null()
+        {
+            return None;
+        }
+        let mut best_dbm: Option<f32> = None;
+        unsafe {
+            let count = (*list_ptr).dwNumberOfItems as usize;
+            let ifaces = std::slice::from_raw_parts((*list_ptr).InterfaceInfo.as_ptr(), count);
+            for iface in ifaces {
+                if iface.isState != wlan_interface_state_connected {
+                    continue;
+                }
+                let mut data_size = 0u32;
+                let mut data_ptr: *mut c_void = null_mut();
+                let rc = (self.fn_query)(
+                    self.handle,
+                    &iface.InterfaceGuid,
+                    wlan_intf_opcode_current_connection,
+                    null(),
+                    &mut data_size,
+                    &mut data_ptr,
+                    null_mut(),
+                );
+                if rc == 0
+                    && !data_ptr.is_null()
+                    && data_size as usize >= size_of::<WLAN_CONNECTION_ATTRIBUTES>()
+                {
+                    let attrs = &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES);
+                    let quality = attrs.wlanAssociationAttributes.wlanSignalQuality.min(100);
+                    best_dbm = Some((quality as f32 * 0.5) - 100.0);
+                    (self.fn_free)(data_ptr);
+                    break;
+                }
+                if !data_ptr.is_null() {
+                    (self.fn_free)(data_ptr);
+                }
+            }
+            (self.fn_free)(list_ptr as *mut c_void);
+        }
+        best_dbm
+    }
+}
+
+unsafe fn load_sym<T: Copy>(lib: HMODULE, name: &[u8]) -> Option<T> {
+    GetProcAddress(lib, name.as_ptr()).map(|p| std::mem::transmute_copy::<_, T>(&p))
+}
+
+// ── PDH Performance Counters (Locale-Independent English Paths) ──────────────
+
 struct PdhCounters {
     query: isize,
+    cpu_perf: Option<isize>,
+    thermal_zones: Option<isize>,
     gpu_util: Option<isize>,
     gpu_vram: Option<isize>,
     gpu_shared: Option<isize>,
-    disk_read: Option<isize>,
-    disk_write: Option<isize>,
+    disk_read_arr: Option<isize>,
+    disk_write_arr: Option<isize>,
     swap_in: Option<isize>,
     swap_out: Option<isize>,
 }
@@ -94,11 +244,13 @@ impl PdhCounters {
         if !ok {
             return Self {
                 query: 0,
+                cpu_perf: None,
+                thermal_zones: None,
                 gpu_util: None,
                 gpu_vram: None,
                 gpu_shared: None,
-                disk_read: None,
-                disk_write: None,
+                disk_read_arr: None,
+                disk_write_arr: None,
                 swap_in: None,
                 swap_out: None,
             };
@@ -114,11 +266,13 @@ impl PdhCounters {
         };
         let s = Self {
             query,
+            cpu_perf: add(r"\Processor Information(*)\% Processor Performance"),
+            thermal_zones: add(r"\Thermal Zone Information(*)\Temperature"),
             gpu_util: add(r"\GPU Engine(*)\Utilization Percentage"),
             gpu_vram: add(r"\GPU Adapter Memory(*)\Dedicated Usage"),
             gpu_shared: add(r"\GPU Adapter Memory(*)\Shared Usage"),
-            disk_read: add(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec"),
-            disk_write: add(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec"),
+            disk_read_arr: add(r"\LogicalDisk(*)\Disk Read Bytes/sec"),
+            disk_write_arr: add(r"\LogicalDisk(*)\Disk Write Bytes/sec"),
             swap_in: add(r"\Memory\Pages Input/sec"),
             swap_out: add(r"\Memory\Pages Output/sec"),
         };
@@ -148,8 +302,10 @@ impl PdhCounters {
         None
     }
 
-    fn sum_array_double(counter: Option<isize>) -> Option<f64> {
-        let h = counter?;
+    fn read_named_doubles(counter: Option<isize>) -> Vec<(String, f64)> {
+        let Some(h) = counter else {
+            return Vec::new();
+        };
         let mut buf_size = 0u32;
         let mut item_count = 0u32;
         unsafe {
@@ -162,7 +318,7 @@ impl PdhCounters {
             );
         }
         if buf_size == 0 || item_count == 0 {
-            return None;
+            return Vec::new();
         }
         let mut raw = vec![0u8; buf_size as usize];
         let items_ptr = raw.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
@@ -176,23 +332,26 @@ impl PdhCounters {
             )
         };
         if rc != 0 {
-            return None;
+            return Vec::new();
         }
         let slice = unsafe { std::slice::from_raw_parts(items_ptr, item_count as usize) };
-        let mut sum = 0.0f64;
+        let mut out = Vec::with_capacity(slice.len());
         for item in slice {
             if item.FmtValue.CStatus == 0 {
                 let v = unsafe { item.FmtValue.Anonymous.doubleValue };
-                if v.is_finite() && v > 0.0 {
-                    sum += v;
+                if v.is_finite() && v >= 0.0 {
+                    let name = unsafe { wide_ptr_to_string(item.szName) };
+                    out.push((name, v));
                 }
             }
         }
-        Some(sum)
+        out
     }
 
-    fn sum_array_u64(counter: Option<isize>) -> Option<u64> {
-        let h = counter?;
+    fn read_named_u64s(counter: Option<isize>) -> Vec<(String, u64)> {
+        let Some(h) = counter else {
+            return Vec::new();
+        };
         let mut buf_size = 0u32;
         let mut item_count = 0u32;
         unsafe {
@@ -205,7 +364,7 @@ impl PdhCounters {
             );
         }
         if buf_size == 0 || item_count == 0 {
-            return None;
+            return Vec::new();
         }
         let mut raw = vec![0u8; buf_size as usize];
         let items_ptr = raw.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
@@ -219,21 +378,280 @@ impl PdhCounters {
             )
         };
         if rc != 0 {
-            return None;
+            return Vec::new();
         }
         let slice = unsafe { std::slice::from_raw_parts(items_ptr, item_count as usize) };
-        let mut sum = 0u64;
+        let mut out = Vec::with_capacity(slice.len());
         for item in slice {
             if item.FmtValue.CStatus == 0 {
                 let v = unsafe { item.FmtValue.Anonymous.largeValue };
                 if v > 0 {
-                    sum = sum.saturating_add(v as u64);
+                    let name = unsafe { wide_ptr_to_string(item.szName) };
+                    out.push((name, v as u64));
                 }
             }
         }
-        Some(sum)
+        out
+    }
+
+    /// Task-Manager-accurate GPU utilization: sum active processes per `(luid, engtype)`
+    /// and take the highest engine load so 3D + Copy + VideoDecode never over-count.
+    fn gpu_engine_max_pct(&self) -> Option<f32> {
+        let items = Self::read_named_doubles(self.gpu_util);
+        if items.is_empty() {
+            return None;
+        }
+        let mut by_engine: HashMap<(&str, &str), f64> = HashMap::new();
+        for (name, val) in &items {
+            if *val <= 0.0 {
+                continue;
+            }
+            let luid = name
+                .find("luid_")
+                .and_then(|i| name[i..].split("_phys_").next())
+                .unwrap_or("gpu0");
+            let eng = name
+                .rfind("engtype_")
+                .map(|i| &name[i..])
+                .unwrap_or("3D");
+            *by_engine.entry((luid, eng)).or_insert(0.0) += *val;
+        }
+        let max_val = by_engine.values().copied().fold(0.0f64, f64::max);
+        Some((max_val as f32).clamp(0.0, 100.0))
+    }
+
+    /// Highest active GPU adapter memory counter (avoids double-counting iGPU + dGPU).
+    fn max_adapter_u64(counter: Option<isize>) -> Option<u64> {
+        let items = Self::read_named_u64s(counter);
+        items.into_iter().map(|(_, v)| v).max()
+    }
+
+    /// Parse `\Processor Information(*)\% Processor Performance` into per-core multipliers.
+    fn cpu_perf_ratios(&self) -> (Option<f64>, HashMap<usize, f64>) {
+        let mut total = None;
+        let mut per_core = HashMap::new();
+        for (name, pct) in Self::read_named_doubles(self.cpu_perf) {
+            if pct <= 1.0 || pct > 400.0 {
+                continue;
+            }
+            if name == "_Total" {
+                total = Some(pct / 100.0);
+            } else if let Some((_, core_s)) = name.split_once(',') {
+                if let Ok(idx) = core_s.parse::<usize>() {
+                    per_core.insert(idx, pct / 100.0);
+                }
+            }
+        }
+        (total, per_core)
+    }
+
+    /// Read ACPI thermal zones from PDH (`Kelvin` -> `°C`) and return the hottest plausible zone.
+    fn max_thermal_zone_c(&self) -> Option<f32> {
+        let mut hottest: Option<f32> = None;
+        for (_, raw) in Self::read_named_doubles(self.thermal_zones) {
+            if let Some(c) = kelvin_to_celsius(raw) {
+                hottest = Some(hottest.map_or(c, |prev| prev.max(c)));
+            }
+        }
+        hottest
+    }
+
+    /// Per-volume LogicalDisk bytes/sec map (`"C:"` -> rate) plus `"_Total"`.
+    fn logical_disk_rates(counter: Option<isize>) -> HashMap<String, f64> {
+        let mut map = HashMap::new();
+        for (name, val) in Self::read_named_doubles(counter) {
+            map.insert(name.to_uppercase(), val);
+        }
+        map
     }
 }
+
+fn kelvin_to_celsius(raw: f64) -> Option<f32> {
+    // PDH reports Kelvin (e.g. 318 K) or tenths of Kelvin (e.g. 3182 dK) depending on driver.
+    let c = if raw > 1500.0 {
+        raw / 10.0 - 273.15
+    } else if raw > 200.0 {
+        raw - 273.15
+    } else {
+        raw
+    };
+    ((10.0..=125.0).contains(&c)).then_some(c as f32)
+}
+
+/// On-demand ACPI thermal zone reader for the Diagnostics Sensors table.
+pub(crate) fn read_acpi_thermal_zones_once() -> Vec<(String, f32)> {
+    let mut query: isize = 0;
+    if unsafe { PdhOpenQueryW(null(), 0, &mut query) } != 0 || query == 0 {
+        return Vec::new();
+    }
+    let wide = to_wide(r"\Thermal Zone Information(*)\Temperature");
+    let mut counter: isize = 0;
+    let mut out = Vec::new();
+    if unsafe { PdhAddEnglishCounterW(query, wide.as_ptr(), 0, &mut counter) } == 0 && counter != 0
+    {
+        unsafe {
+            let _ = PdhCollectQueryData(query);
+        }
+        for (name, raw) in PdhCounters::read_named_doubles(Some(counter)) {
+            if let Some(c) = kelvin_to_celsius(raw) {
+                out.push((name, c));
+            }
+        }
+    }
+    unsafe {
+        let _ = PdhCloseQuery(query);
+    }
+    out
+}
+
+// ── Physical Storage Metadata (`IOCTL_STORAGE_QUERY_PROPERTY`, zero Admin) ──
+
+#[derive(Clone, Debug)]
+struct VolumeEntry {
+    drive_key: String, // "C:"
+    part: PartitionInfo,
+    phys_disk_num: Option<u32>,
+    model: String,
+    dtype: String,
+}
+
+fn query_volume_storage_meta(drive_key: &str) -> (Option<u32>, String, String) {
+    let dev_path = to_wide(&format!(r"\\.\{}", drive_key));
+    let h = unsafe {
+        CreateFileW(
+            dev_path.as_ptr(),
+            0, // Metadata-only query: succeeds as standard non-admin user!
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
+        return (None, "Windows Storage Drive".into(), "Disk".into());
+    }
+
+    // 1. Physical drive number
+    let mut sdn: STORAGE_DEVICE_NUMBER = unsafe { zeroed() };
+    let mut ret = 0u32;
+    let disk_num = if unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            null(),
+            0,
+            &mut sdn as *mut _ as *mut c_void,
+            size_of::<STORAGE_DEVICE_NUMBER>() as u32,
+            &mut ret,
+            null_mut(),
+        )
+    } != 0
+    {
+        Some(sdn.DeviceNumber)
+    } else {
+        None
+    };
+
+    // 2. Vendor, Product model & Bus type
+    let mut model = String::new();
+    let mut bus_type = 0i32;
+    let mut query: STORAGE_PROPERTY_QUERY = unsafe { zeroed() };
+    query.PropertyId = StorageDeviceProperty;
+    query.QueryType = PropertyStandardQuery;
+    let mut buf = vec![0u8; 1024];
+    let mut out_bytes = 0u32;
+    if unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            &query as *const _ as *const c_void,
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            buf.as_mut_ptr() as *mut c_void,
+            buf.len() as u32,
+            &mut out_bytes,
+            null_mut(),
+        )
+    } != 0
+        && out_bytes as usize >= size_of::<STORAGE_DEVICE_DESCRIPTOR>()
+    {
+        let desc = unsafe { &*(buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR) };
+        bus_type = desc.BusType;
+        let vendor = read_cstr_at(&buf, desc.VendorIdOffset as usize);
+        let product = read_cstr_at(&buf, desc.ProductIdOffset as usize);
+        model = match (vendor.is_empty(), product.is_empty()) {
+            (false, false) => {
+                if product.to_lowercase().starts_with(&vendor.to_lowercase()) {
+                    product
+                } else {
+                    format!("{} {}", vendor, product)
+                }
+            }
+            (true, false) => product,
+            (false, true) => vendor,
+            (true, true) => String::new(),
+        };
+    }
+
+    // 3. NVMe / USB / SSD / HDD classification
+    let dtype = if bus_type == BusTypeNvme {
+        "NVMe"
+    } else if bus_type == BusTypeUsb {
+        "USB"
+    } else if [BusTypeSata, BusTypeAta, BusTypeAtapi, BusTypeScsi, BusTypeSas].contains(&bus_type) {
+        let mut sq: STORAGE_PROPERTY_QUERY = unsafe { zeroed() };
+        sq.PropertyId = StorageDeviceSeekPenaltyProperty;
+        sq.QueryType = PropertyStandardQuery;
+        let mut sp: DEVICE_SEEK_PENALTY_DESCRIPTOR = unsafe { zeroed() };
+        let mut sp_bytes = 0u32;
+        if unsafe {
+            DeviceIoControl(
+                h,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                &sq as *const _ as *const c_void,
+                size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                &mut sp as *mut _ as *mut c_void,
+                size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+                &mut sp_bytes,
+                null_mut(),
+            )
+        } != 0
+        {
+            if sp.IncursSeekPenalty == 0 {
+                "SSD"
+            } else {
+                "HDD"
+            }
+        } else {
+            "SSD"
+        }
+    } else {
+        "Disk"
+    };
+
+    unsafe {
+        CloseHandle(h);
+    }
+
+    if model.is_empty() {
+        model = format!("Windows {} Drive", dtype);
+    }
+    (disk_num, model, dtype.into())
+}
+
+fn read_cstr_at(buf: &[u8], offset: usize) -> String {
+    if offset == 0 || offset >= buf.len() {
+        return String::new();
+    }
+    let slice = &buf[offset..];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    String::from_utf8_lossy(&slice[..end])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// ── Static GPU Info ──────────────────────────────────────────────────────────
 
 struct GpuStatic {
     present: bool,
@@ -243,27 +661,32 @@ struct GpuStatic {
     vram_total: Option<u64>,
 }
 
+// ── TelemetryEngine ──────────────────────────────────────────────────────────
+
 pub struct TelemetryEngine {
     pdh: PdhCounters,
+    nvml: Option<NvmlClient>,
+    wlan: Option<WlanClient>,
     // CPU
     cpu_model: String,
     phys_cores: usize,
     logical_threads: usize,
     base_mhz: Option<f32>,
     cpu_caches: String,
-    prev_sys_times: Option<(u64, u64)>, // (total, idle)
-    prev_per_core: Vec<(u64, u64)>,     // (total, idle)
+    prev_sys_times: Option<(u64, u64)>,
+    prev_per_core: Vec<(u64, u64)>,
     // GPU
     gpu: GpuStatic,
     // Memory
     page_size: u64,
     // Storage
-    cached_parts: Vec<PartitionInfo>,
-    last_parts_ts: Instant,
+    cached_vols: Vec<VolumeEntry>,
+    last_vols_ts: Instant,
     // Network
     prev_net: HashMap<u64, (u64, u64, Instant)>,
-    cached_ip: String,
-    last_ip_ts: Instant,
+    cached_ips: HashMap<u32, String>,
+    cached_wifi_dbm: Option<f32>,
+    last_net_meta_ts: Instant,
     // System
     distro: String,
     kernel: String,
@@ -292,7 +715,7 @@ impl TelemetryEngine {
             r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
             "ProcessorNameString",
         )
-        .map(|s| s.trim().to_string())
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Windows x64 CPU".into());
 
@@ -303,12 +726,16 @@ impl TelemetryEngine {
         )
         .map(|v| v as f32);
 
+        let nvml = NvmlClient::try_load();
+        let wlan = WlanClient::try_load();
         let gpu = discover_primary_gpu();
         let (distro, kernel) = detect_windows_version();
         let past = Instant::now() - Duration::from_secs(60);
 
         let mut engine = Self {
             pdh: PdhCounters::new(),
+            nvml,
+            wlan,
             cpu_model,
             phys_cores,
             logical_threads,
@@ -318,18 +745,18 @@ impl TelemetryEngine {
             prev_per_core: Vec::new(),
             gpu,
             page_size,
-            cached_parts: Vec::new(),
-            last_parts_ts: past,
+            cached_vols: Vec::new(),
+            last_vols_ts: past,
             prev_net: HashMap::new(),
-            cached_ip: "—".into(),
-            last_ip_ts: past,
+            cached_ips: HashMap::new(),
+            cached_wifi_dbm: None,
+            last_net_meta_ts: past,
             distro,
             kernel,
             cached_plan: "Balanced".into(),
             last_plan_ts: past,
         };
 
-        // Prime initial CPU deltas
         let _ = engine.sample_cpu_loads();
         engine
     }
@@ -338,7 +765,7 @@ impl TelemetryEngine {
         let now = Instant::now();
         self.pdh.collect();
 
-        if now.duration_since(self.last_plan_ts) >= Duration::from_secs(4) {
+        if now.duration_since(self.last_plan_ts) >= Duration::from_secs(3) {
             self.cached_plan = crate::integrations::active_windows_power_plan_name();
             self.last_plan_ts = now;
         }
@@ -374,7 +801,6 @@ impl TelemetryEngine {
     }
 
     fn sample_cpu_loads(&mut self) -> (f32, Vec<f32>) {
-        // Per-thread CPU performance via NtQuerySystemInformation
         let mut buf = vec![
             unsafe { zeroed::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>() };
             self.logical_threads
@@ -397,8 +823,8 @@ impl TelemetryEngine {
             let mut cur = Vec::with_capacity(count);
             for item in &buf[..count] {
                 let idle = item.IdleTime.max(0) as u64;
-                // Windows KernelTime includes IdleTime
-                let total = (item.KernelTime.max(0) as u64).saturating_add(item.UserTime.max(0) as u64);
+                let total =
+                    (item.KernelTime.max(0) as u64).saturating_add(item.UserTime.max(0) as u64);
                 cur.push((total, idle));
             }
             if self.prev_per_core.len() == cur.len() {
@@ -418,7 +844,6 @@ impl TelemetryEngine {
             self.prev_per_core = cur;
         }
 
-        // Aggregate fallback via GetSystemTimes
         let mut ft_idle: FILETIME = unsafe { zeroed() };
         let mut ft_kernel: FILETIME = unsafe { zeroed() };
         let mut ft_user: FILETIME = unsafe { zeroed() };
@@ -449,8 +874,8 @@ impl TelemetryEngine {
 
     fn collect_cpu(&mut self) -> CpuSnapshot {
         let (total_load, loads) = self.sample_cpu_loads();
+        let (total_perf_ratio, per_core_perf) = self.pdh.cpu_perf_ratios();
 
-        // Live per-core current & max frequencies via CallNtPowerInformation
         let mut ppi = vec![ProcessorPowerInformation::default(); self.logical_threads];
         let ppi_ok = unsafe {
             CallNtPowerInformation(
@@ -464,21 +889,32 @@ impl TelemetryEngine {
 
         let mut freq_sum = 0.0f64;
         let mut freq_cnt = 0usize;
-        let mut max_mhz = self.base_mhz;
+        let mut max_seen_mhz: Option<f32> = self.base_mhz;
+        let mut min_seen_mhz: Option<f32> = None;
         let mut cores = Vec::with_capacity(loads.len());
+
         for (i, &load) in loads.iter().enumerate() {
-            let freq_mhz = if ppi_ok && i < ppi.len() && ppi[i].current_mhz > 0 {
-                let cm = ppi[i].current_mhz as f32;
-                if ppi[i].max_mhz > 0 {
-                    max_mhz = Some(ppi[i].max_mhz as f32);
-                }
-                Some(cm)
+            let ppi_base = if ppi_ok && i < ppi.len() && ppi[i].max_mhz > 0 {
+                Some(ppi[i].max_mhz as f32)
             } else {
                 self.base_mhz
             };
+            // Prefer real Turbo Boost clock from PDH `% Processor Performance` * base MHz
+            let freq_mhz = if let (Some(base), Some(&ratio)) = (ppi_base, per_core_perf.get(&i)) {
+                Some((base as f64 * ratio).clamp(400.0, 7500.0) as f32)
+            } else if let (Some(base), Some(ratio)) = (ppi_base, total_perf_ratio) {
+                Some((base as f64 * ratio).clamp(400.0, 7500.0) as f32)
+            } else if ppi_ok && i < ppi.len() && ppi[i].current_mhz > 0 {
+                Some(ppi[i].current_mhz as f32)
+            } else {
+                ppi_base
+            };
+
             if let Some(f) = freq_mhz {
                 freq_sum += f as f64;
                 freq_cnt += 1;
+                max_seen_mhz = Some(max_seen_mhz.map_or(f, |m| m.max(f)));
+                min_seen_mhz = Some(min_seen_mhz.map_or(f, |m| m.min(f)));
             }
             cores.push(CoreSnapshot {
                 id: i,
@@ -487,6 +923,11 @@ impl TelemetryEngine {
             });
         }
         let avg_freq_mhz = (freq_cnt > 0).then(|| (freq_sum / freq_cnt as f64) as f32);
+        let boost = match (avg_freq_mhz, self.base_mhz) {
+            (Some(avg), Some(base)) if base > 500.0 => Some(avg > base * 1.03),
+            _ => None,
+        };
+        let temp_c = self.pdh.max_thermal_zone_c();
 
         CpuSnapshot {
             model: self.cpu_model.clone(),
@@ -494,15 +935,15 @@ impl TelemetryEngine {
             logical_threads: loads.len().max(self.logical_threads),
             total_load,
             avg_freq_mhz,
-            min_freq_mhz: self.base_mhz,
-            max_freq_mhz: max_mhz,
-            temp_c: None,
+            min_freq_mhz: min_seen_mhz.or(self.base_mhz),
+            max_freq_mhz: max_seen_mhz,
+            temp_c,
             power_w: None,
-            power_label: "N/A".into(),
+            power_label: "ACPI".into(),
             driver: "Windows ACPI".into(),
             governor: self.cached_plan.clone(),
-            epp: "Win32".into(),
-            boost: None,
+            epp: "NT".into(),
+            boost,
             sched_ext: "NT Kernel".into(),
             caches: self.cpu_caches.clone(),
             cores,
@@ -510,13 +951,44 @@ impl TelemetryEngine {
     }
 
     fn collect_gpu(&self) -> GpuSnapshot {
+        let gtt_used = PdhCounters::max_adapter_u64(self.pdh.gpu_shared);
+
+        // Highest-fidelity path: direct NVIDIA NVML live sensors
+        if let Some(ref nvml) = self.nvml {
+            let s = nvml.sample();
+            let pdh_load = self.pdh.gpu_engine_max_pct();
+            let mut profile = match s.pstate {
+                Some(ps) => format!("WDDM · P{}", ps),
+                None => "WDDM · NVML".into(),
+            };
+            if let Some(fp) = s.fan_pct {
+                profile.push_str(&format!(" · Fan {}%", fp));
+            }
+            return GpuSnapshot {
+                present: true,
+                card_id: "NVML 0".into(),
+                vendor: "NVIDIA".into(),
+                model: s.name,
+                driver: s.driver,
+                load_pct: s.load_pct.or(pdh_load),
+                core_mhz: s.core_mhz,
+                mem_mhz: s.mem_mhz,
+                temp_c: s.temp_c,
+                vram_used: s.vram_used.or_else(|| PdhCounters::max_adapter_u64(self.pdh.gpu_vram)),
+                vram_total: s.vram_total.or(self.gpu.vram_total),
+                gtt_used,
+                gtt_total: None,
+                power_w: s.power_w,
+                fan_rpm: None,
+                power_profile: profile,
+            };
+        }
+
         if !self.gpu.present {
             return GpuSnapshot::default();
         }
-        let load_pct = PdhCounters::sum_array_double(self.pdh.gpu_util)
-            .map(|v| (v as f32).clamp(0.0, 100.0));
-        let vram_used = PdhCounters::sum_array_u64(self.pdh.gpu_vram);
-        let gtt_used = PdhCounters::sum_array_u64(self.pdh.gpu_shared);
+        let load_pct = self.pdh.gpu_engine_max_pct();
+        let vram_used = PdhCounters::max_adapter_u64(self.pdh.gpu_vram);
 
         GpuSnapshot {
             present: true,
@@ -566,7 +1038,6 @@ impl TelemetryEngine {
             0
         };
 
-        // Pagefile (Windows Swap equivalent)
         let swap_total = if ok {
             ms.ullTotalPageFile.saturating_sub(ms.ullTotalPhys)
         } else {
@@ -604,46 +1075,73 @@ impl TelemetryEngine {
     }
 
     fn collect_storage(&mut self, now: Instant) -> StorageSnapshot {
-        if now.duration_since(self.last_parts_ts) >= Duration::from_secs(5)
-            || self.cached_parts.is_empty()
+        if now.duration_since(self.last_vols_ts) >= Duration::from_secs(6)
+            || self.cached_vols.is_empty()
         {
-            self.cached_parts = collect_windows_drives();
-            self.last_parts_ts = now;
+            self.cached_vols = collect_windows_volumes();
+            self.last_vols_ts = now;
         }
 
-        let total_read_bps = PdhCounters::read_double(self.pdh.disk_read).unwrap_or(0.0);
-        let total_write_bps = PdhCounters::read_double(self.pdh.disk_write).unwrap_or(0.0);
+        let read_rates = PdhCounters::logical_disk_rates(self.pdh.disk_read_arr);
+        let write_rates = PdhCounters::logical_disk_rates(self.pdh.disk_write_arr);
+        let total_read_bps = read_rates.get("_TOTAL").copied().unwrap_or(0.0);
+        let total_write_bps = write_rates.get("_TOTAL").copied().unwrap_or(0.0);
 
         let sys_drive = env::var("SystemDrive")
             .unwrap_or_else(|_| "C:".into())
             .to_uppercase();
         let root = self
-            .cached_parts
+            .cached_vols
             .iter()
-            .find(|p| p.mount.to_uppercase().starts_with(&sys_drive))
-            .or_else(|| self.cached_parts.first());
+            .find(|v| v.drive_key == sys_drive)
+            .or_else(|| self.cached_vols.first());
         let (root_used, root_total, root_pct) = root
-            .map(|r| (r.used, r.total, r.pct))
+            .map(|r| (r.part.used, r.part.total, r.part.pct))
             .unwrap_or((0, 0, 0.0));
 
-        let disks: Vec<DiskInfo> = self
-            .cached_parts
-            .iter()
-            .enumerate()
-            .map(|(i, p)| DiskInfo {
-                name: p.mount.clone(),
-                model: format!("Windows Volume ({})", p.fstype),
-                dtype: "Disk".into(),
-                size_bytes: p.total,
-                read_bps: if i == 0 { total_read_bps } else { 0.0 },
-                write_bps: if i == 0 { total_write_bps } else { 0.0 },
-                temp_c: None,
-            })
-            .collect();
+        // Deduplicate volumes onto their real PhysicalDriveN while summing per-volume R/W throughput
+        let mut by_phys: BTreeMap<u32, DiskInfo> = BTreeMap::new();
+        let mut ungrouped: Vec<DiskInfo> = Vec::new();
+        for vol in &self.cached_vols {
+            let r_bps = read_rates.get(&vol.drive_key).copied().unwrap_or(0.0);
+            let w_bps = write_rates.get(&vol.drive_key).copied().unwrap_or(0.0);
+            if let Some(num) = vol.phys_disk_num {
+                by_phys
+                    .entry(num)
+                    .and_modify(|d| {
+                        d.size_bytes = d.size_bytes.saturating_add(vol.part.total);
+                        d.read_bps += r_bps;
+                        d.write_bps += w_bps;
+                    })
+                    .or_insert_with(|| DiskInfo {
+                        name: format!("Disk {}", num),
+                        model: vol.model.clone(),
+                        dtype: vol.dtype.clone(),
+                        size_bytes: vol.part.total,
+                        read_bps: r_bps,
+                        write_bps: w_bps,
+                        temp_c: None,
+                    });
+            } else {
+                ungrouped.push(DiskInfo {
+                    name: vol.drive_key.clone(),
+                    model: vol.model.clone(),
+                    dtype: vol.dtype.clone(),
+                    size_bytes: vol.part.total,
+                    read_bps: r_bps,
+                    write_bps: w_bps,
+                    temp_c: None,
+                });
+            }
+        }
+        let mut disks: Vec<DiskInfo> = by_phys.into_values().collect();
+        disks.extend(ungrouped);
+
+        let partitions = self.cached_vols.iter().map(|v| v.part.clone()).collect();
 
         StorageSnapshot {
             disks,
-            partitions: self.cached_parts.clone(),
+            partitions,
             total_read_bps,
             total_write_bps,
             root_used,
@@ -653,14 +1151,17 @@ impl TelemetryEngine {
     }
 
     fn collect_net(&mut self, now: Instant) -> NetworkSnapshot {
-        if now.duration_since(self.last_ip_ts) >= Duration::from_secs(4) {
-            self.cached_ip = read_primary_ipv4();
-            self.last_ip_ts = now;
+        if now.duration_since(self.last_net_meta_ts) >= Duration::from_secs(4) {
+            self.cached_ips = read_ipv4_by_if_index();
+            self.cached_wifi_dbm = self.wlan.as_ref().and_then(WlanClient::read_signal_dbm);
+            self.last_net_meta_ts = now;
         }
 
         let mut rx_bps = 0.0;
         let mut tx_bps = 0.0;
         let mut primary = String::new();
+        let mut primary_if_idx = 0u32;
+        let mut primary_score = 0u8;
         let mut vpn = String::new();
 
         unsafe {
@@ -675,23 +1176,33 @@ impl TelemetryEngine {
                     let alias = wide_to_string(&row.Alias);
                     let desc = wide_to_string(&row.Description);
                     let low = format!("{} {}", alias, desc).to_lowercase();
-                    if low.contains("filter") || low.contains("qos") || low.contains("miniport") {
+                    if is_virtual_noise_adapter(&low) {
                         continue;
                     }
-                    let is_vpn = ["wireguard", "wintun", "tap-", "tailscale", "zerotier", "vpn", "tun"]
-                        .iter()
-                        .any(|k| low.contains(k));
-                    if is_vpn {
+                    if is_vpn_adapter(&low) {
                         if vpn.is_empty() {
                             vpn = alias;
                         }
                         continue;
                     }
+
                     let rb = row.InOctets;
                     let tb = row.OutOctets;
-                    if primary.is_empty() || (rb > 0 && (low.contains("wi-fi") || low.contains("ethernet"))) {
+                    let has_ip = self.cached_ips.contains_key(&row.InterfaceIndex);
+                    let is_main = low.contains("wi-fi")
+                        || low.contains("wireless")
+                        || low.contains("ethernet")
+                        || low.contains("realtek")
+                        || low.contains("intel")
+                        || low.contains("mediatek")
+                        || low.contains("qualcomm");
+                    let score = u8::from(has_ip) * 4 + u8::from(is_main) * 2 + u8::from(rb > 0);
+                    if score > primary_score || primary.is_empty() {
                         primary = alias;
+                        primary_if_idx = row.InterfaceIndex;
+                        primary_score = score;
                     }
+
                     let key = row.InterfaceLuid.Value;
                     if let Some(&(prb, ptb, pts)) = self.prev_net.get(&key) {
                         let dt = now.duration_since(pts).as_secs_f64();
@@ -706,18 +1217,116 @@ impl TelemetryEngine {
             }
         }
 
+        let ipv4 = self
+            .cached_ips
+            .get(&primary_if_idx)
+            .or_else(|| self.cached_ips.values().next())
+            .cloned()
+            .unwrap_or_else(|| "—".into());
+
         NetworkSnapshot {
             rx_bps,
             tx_bps,
             primary_iface: if primary.is_empty() { "Offline".into() } else { primary },
-            wifi_dbm: None,
-            ipv4: self.cached_ip.clone(),
+            wifi_dbm: self.cached_wifi_dbm,
+            ipv4,
             vpn_iface: vpn,
         }
     }
 }
 
-fn collect_power() -> PowerSnapshot {
+fn is_virtual_noise_adapter(low: &str) -> bool {
+    [
+        "filter",
+        "qos",
+        "miniport",
+        "vethernet",
+        "hyper-v",
+        "virtualbox",
+        "vmware",
+        "teredo",
+        "isatap",
+        "bluetooth",
+        "npcap",
+        "kernel debug",
+        "wfp ",
+        "pseudo",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
+fn is_vpn_adapter(low: &str) -> bool {
+    [
+        "wireguard",
+        "wintun",
+        "amnezia",
+        "openvpn",
+        "nordlynx",
+        "mullvad",
+        "cloudflare",
+        "tailscale",
+        "zerotier",
+        "tap-",
+        "vpn",
+        "cisco",
+        "fortinet",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
+// ── Power & Battery (`SystemBatteryState` + `GetSystemPowerStatus`) ──────────
+
+pub(crate) fn collect_power() -> PowerSnapshot {
+    let mut bs: SYSTEM_BATTERY_STATE = unsafe { zeroed() };
+    let bs_ok = unsafe {
+        CallNtPowerInformation(
+            SystemBatteryState,
+            null(),
+            0,
+            &mut bs as *mut _ as *mut c_void,
+            size_of::<SYSTEM_BATTERY_STATE>() as u32,
+        ) == 0
+    };
+
+    if bs_ok && bs.BatteryPresent != 0 {
+        let status = if bs.Charging != 0 {
+            "Charging"
+        } else if bs.Discharging != 0 {
+            "Discharging"
+        } else if bs.AcOnLine != 0 {
+            "Full"
+        } else {
+            "Idle"
+        }
+        .to_string();
+
+        let cap_pct = if bs.MaxCapacity > 0 {
+            Some(((bs.RemainingCapacity as f64 / bs.MaxCapacity as f64) * 100.0).clamp(0.0, 100.0) as f32)
+        } else {
+            None
+        };
+        let energy_full_wh = (bs.MaxCapacity > 0).then(|| bs.MaxCapacity as f32 / 1000.0);
+        let energy_now_wh = (bs.MaxCapacity > 0).then(|| bs.RemainingCapacity as f32 / 1000.0);
+        let rate_mw = bs.Rate as i32;
+        let power_w = (rate_mw != 0 && rate_mw != i32::MIN)
+            .then(|| (rate_mw.unsigned_abs() as f32 / 1000.0).clamp(0.1, 300.0));
+        let time_rem_sec =
+            (bs.EstimatedTime > 0 && bs.EstimatedTime < u32::MAX - 10).then_some(bs.EstimatedTime as u64);
+
+        return PowerSnapshot {
+            has_battery: true,
+            status,
+            capacity_pct: cap_pct,
+            power_w,
+            health_pct: None,
+            energy_now_wh,
+            energy_full_wh,
+            time_rem_sec,
+        };
+    }
+
     let mut sps: SYSTEM_POWER_STATUS = unsafe { zeroed() };
     if unsafe { GetSystemPowerStatus(&mut sps) } == 0 {
         return PowerSnapshot {
@@ -757,7 +1366,7 @@ fn collect_power() -> PowerSnapshot {
     }
 }
 
-fn collect_windows_drives() -> Vec<PartitionInfo> {
+fn collect_windows_volumes() -> Vec<VolumeEntry> {
     let mut buf = [0u16; 260];
     let len = unsafe { GetLogicalDriveStringsW(buf.len() as u32, buf.as_mut_ptr()) } as usize;
     if len == 0 || len > buf.len() {
@@ -790,12 +1399,13 @@ fn collect_windows_drives() -> Vec<PartitionInfo> {
         {
             continue;
         }
+        let mut vol_buf = [0u16; 64];
         let mut fs_buf = [0u16; 64];
-        let fstype = if unsafe {
+        let (label, fstype) = if unsafe {
             GetVolumeInformationW(
                 root_w.as_ptr(),
-                null_mut(),
-                0,
+                vol_buf.as_mut_ptr(),
+                vol_buf.len() as u32,
                 null_mut(),
                 null_mut(),
                 null_mut(),
@@ -804,22 +1414,35 @@ fn collect_windows_drives() -> Vec<PartitionInfo> {
             )
         } != 0
         {
-            wide_to_string(&fs_buf)
+            (wide_to_string(&vol_buf), wide_to_string(&fs_buf))
         } else {
-            "NTFS".into()
+            (String::new(), "NTFS".into())
         };
         let used = total.saturating_sub(total_free);
         let pct = (used as f64 / total as f64 * 100.0) as f32;
-        let mount = String::from_utf16_lossy(chunk);
-        out.push(PartitionInfo {
-            mount,
-            fstype,
-            total,
-            used,
-            pct,
+        let root_str = String::from_utf16_lossy(chunk);
+        let drive_key = root_str.trim_end_matches('\\').to_uppercase();
+        let mount = if label.is_empty() {
+            root_str
+        } else {
+            format!("{} ({})", root_str, label)
+        };
+        let (phys_disk_num, model, media_type) = query_volume_storage_meta(&drive_key);
+        out.push(VolumeEntry {
+            drive_key,
+            part: PartitionInfo {
+                mount,
+                fstype,
+                total,
+                used,
+                pct,
+            },
+            phys_disk_num,
+            model,
+            dtype: media_type,
         });
     }
-    out.sort_by(|a, b| a.mount.cmp(&b.mount));
+    out.sort_by(|a, b| a.drive_key.cmp(&b.drive_key));
     out
 }
 
@@ -833,30 +1456,31 @@ fn read_self_rss_mib() -> f32 {
     }
 }
 
-fn read_primary_ipv4() -> String {
+fn read_ipv4_by_if_index() -> HashMap<u32, String> {
+    let mut out = HashMap::new();
     let mut size = 0u32;
     unsafe {
         let _ = GetIpAddrTable(null_mut(), &mut size, 0);
     }
     if size == 0 {
-        return "—".into();
+        return out;
     }
     let mut buf = vec![0u8; size as usize];
     let table_ptr = buf.as_mut_ptr() as *mut MIB_IPADDRTABLE;
     if unsafe { GetIpAddrTable(table_ptr, &mut size, 0) } != 0 {
-        return "—".into();
+        return out;
     }
     let count = unsafe { (*table_ptr).dwNumEntries as usize };
     let rows = unsafe { std::slice::from_raw_parts((*table_ptr).table.as_ptr(), count) };
     for row in rows {
         let octets = row.dwAddr.to_ne_bytes();
-        // Skip 0.0.0.0, 127.x.x.x loopback, and 169.254.x.x APIPA
         if octets[0] == 0 || octets[0] == 127 || (octets[0] == 169 && octets[1] == 254) {
             continue;
         }
-        return format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3]);
+        out.entry(row.dwIndex)
+            .or_insert_with(|| format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3]));
     }
-    "—".into()
+    out
 }
 
 fn discover_cpu_topology(logical_threads: usize) -> (usize, String) {
@@ -914,7 +1538,6 @@ fn discover_cpu_topology(logical_threads: usize) -> (usize, String) {
                 }
                 let cache = unsafe { info.Anonymous.Cache };
                 let kib = (cache.CacheSize as u64) / 1024;
-                // CacheData == 2, CacheUnified == 0
                 match cache.Level {
                     1 if cache.Type == 2 || cache.Type == 0 => l1d += kib,
                     2 => l2 += kib,
@@ -980,7 +1603,6 @@ fn discover_primary_gpu() -> GpuStatic {
             driver,
             vram_total,
         };
-        // Prefer discrete NVIDIA/AMD adapters over generic or integrated when multiple exist
         if vendor == "NVIDIA" || vendor == "AMD" {
             return cand;
         }
@@ -1005,6 +1627,7 @@ fn detect_windows_version() -> (String, String) {
     let disp = reg_read_string(HKEY_LOCAL_MACHINE, key, "DisplayVersion").unwrap_or_default();
     let build_str =
         reg_read_string(HKEY_LOCAL_MACHINE, key, "CurrentBuildNumber").unwrap_or_default();
+    let ubr = reg_read_u64(HKEY_LOCAL_MACHINE, key, "UBR");
     let build_num: u32 = build_str.parse().unwrap_or(0);
     if build_num >= 22000 && name.contains("Windows 10") {
         name = name.replace("Windows 10", "Windows 11");
@@ -1014,13 +1637,15 @@ fn detect_windows_version() -> (String, String) {
     } else {
         format!("{} {}", name, disp)
     };
-    let kernel = if build_str.is_empty() {
-        "NT 10.0".into()
-    } else {
-        format!("Build {}", build_str)
+    let kernel = match (build_str.is_empty(), ubr) {
+        (true, _) => "NT 10.0".into(),
+        (false, Some(u)) => format!("Build {}.{}", build_str, u),
+        (false, None) => format!("Build {}", build_str),
     };
     (distro, kernel)
 }
+
+// ── Shared Win32 Registry & String Helpers ───────────────────────────────────
 
 pub(crate) fn reg_read_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
     let sub_w = to_wide(subkey);
@@ -1093,8 +1718,98 @@ pub(crate) fn reg_read_u64(root: HKEY, subkey: &str, value_name: &str) -> Option
     match reg_type {
         REG_DWORD if bytes >= 4 => Some(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64),
         REG_QWORD if bytes >= 8 => Some(u64::from_le_bytes(buf)),
+        REG_BINARY if bytes >= 8 => Some(u64::from_le_bytes(buf)),
+        REG_BINARY if bytes >= 4 => Some(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64),
         _ => None,
     }
+}
+
+/// Enumerate all `REG_SZ`/`REG_EXPAND_SZ` values under a key (pure UTF-16 -> UTF-8, zero subprocesses).
+pub(crate) fn reg_enum_string_values(root: HKEY, subkey: &str) -> Vec<(String, String)> {
+    let sub_w = to_wide(subkey);
+    let mut hkey: HKEY = null_mut();
+    if unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) } != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut idx = 0u32;
+    let mut name_buf = [0u16; 256];
+    let mut data_buf = vec![0u8; 2048];
+    loop {
+        let mut name_len = name_buf.len() as u32;
+        let mut data_len = data_buf.len() as u32;
+        let mut reg_type = 0u32;
+        let rc = unsafe {
+            RegEnumValueW(
+                hkey,
+                idx,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                null(),
+                &mut reg_type,
+                data_buf.as_mut_ptr(),
+                &mut data_len,
+            )
+        };
+        if rc == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        idx += 1;
+        if rc == ERROR_SUCCESS && (reg_type == REG_SZ || reg_type == 2) && data_len >= 2 {
+            let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let u16_cnt = (data_len as usize) / 2;
+            let mut wval = Vec::with_capacity(u16_cnt);
+            for chunk in data_buf[..u16_cnt * 2].chunks_exact(2) {
+                wval.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            let val = wide_to_string(&wval);
+            if !name.is_empty() {
+                out.push((name, val));
+            }
+        }
+    }
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    out
+}
+
+/// Enumerate immediate child subkey names under a Registry key.
+pub(crate) fn reg_enum_subkeys(root: HKEY, subkey: &str) -> Vec<String> {
+    let sub_w = to_wide(subkey);
+    let mut hkey: HKEY = null_mut();
+    if unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) } != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut idx = 0u32;
+    let mut name_buf = [0u16; 256];
+    loop {
+        let mut name_len = name_buf.len() as u32;
+        let rc = unsafe {
+            RegEnumKeyExW(
+                hkey,
+                idx,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                null(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if rc == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        idx += 1;
+        if rc == ERROR_SUCCESS && name_len > 0 {
+            out.push(String::from_utf16_lossy(&name_buf[..name_len as usize]));
+        }
+    }
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    out
 }
 
 pub(crate) fn to_wide(s: &str) -> Vec<u16> {
@@ -1104,6 +1819,17 @@ pub(crate) fn to_wide(s: &str) -> Vec<u16> {
 pub(crate) fn wide_to_string(slice: &[u16]) -> String {
     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
     String::from_utf16_lossy(&slice[..end])
+}
+
+unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while len < 512 && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
 }
 
 #[inline]

@@ -8,6 +8,8 @@ mod collectors;
 mod discovery;
 mod models;
 #[cfg(windows)]
+pub(crate) mod nvml;
+#[cfg(windows)]
 pub(crate) mod windows;
 
 #[cfg(unix)]

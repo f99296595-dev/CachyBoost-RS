@@ -450,28 +450,40 @@ mod imp {
 mod imp {
     use super::*;
     use std::mem::{size_of, zeroed};
+    use std::ptr::{null, null_mut};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, BOOL, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, LookupAccountSidW, TokenUser, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER,
+    };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::SystemInformation::{
         GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
     };
     use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, SetPriorityClass, TerminateProcess,
-        BELOW_NORMAL_PRIORITY_CLASS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
-        PROCESS_TERMINATE,
+        GetPriorityClass, GetProcessTimes, OpenProcess, OpenProcessToken, SetPriorityClass,
+        TerminateProcess, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS,
+        HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
+        PROCESS_TERMINATE, REALTIME_PRIORITY_CLASS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
     };
 
     use crate::telemetry::windows::{filetime_u64, wide_to_string};
 
     pub struct ProcessScanner {
         prev_cpu: HashMap<i32, (u64, u64, Instant)>, // pid -> (creation_ft, proc_100ns, ts)
+        user_cache: HashMap<(i32, u64), String>,     // (pid, creation_ft) -> resolved owner name
         num_cpus: f64,
         total_ram: u64,
         current_user: String,
@@ -499,6 +511,7 @@ mod imp {
             let current_user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
             Self {
                 prev_cpu: HashMap::with_capacity(384),
+                user_cache: HashMap::with_capacity(384),
                 num_cpus: (si.dwNumberOfProcessors as f64).max(1.0),
                 total_ram,
                 current_user,
@@ -513,6 +526,7 @@ mod imp {
 
             let mut out = Vec::with_capacity(320);
             let mut new_cpu = HashMap::with_capacity(320);
+            let mut new_users = HashMap::with_capacity(320);
             let now = Instant::now();
             let inv_ram_pct = 100.0 / self.total_ram as f64;
 
@@ -528,6 +542,8 @@ mod imp {
                 let mut start_ticks = 0u64;
                 let mut rss_bytes = 0u64;
                 let mut cpu_pct = 0.0f32;
+                let mut nice = 0i32;
+                let mut user = "SYSTEM".to_string();
                 let mut owned = false;
 
                 if pid > 4 {
@@ -562,17 +578,24 @@ mod imp {
                         if unsafe { GetProcessMemoryInfo(h, &mut pmc, pmc.cb) } != 0 {
                             rss_bytes = pmc.WorkingSetSize as u64;
                         }
+
+                        nice = priority_class_to_nice(unsafe { GetPriorityClass(h) });
+
+                        let resolved = self
+                            .user_cache
+                            .get(&(pid, start_ticks))
+                            .cloned()
+                            .or_else(|| read_process_owner(h))
+                            .unwrap_or_else(|| self.current_user.clone());
+                        new_users.insert((pid, start_ticks), resolved.clone());
+                        user = resolved;
+
                         unsafe {
                             CloseHandle(h);
                         }
                     }
                 }
 
-                let user = if owned {
-                    self.current_user.clone()
-                } else {
-                    "SYSTEM".into()
-                };
                 let is_prot = is_protected(pid, &name, &user);
 
                 out.push(ProcEntry {
@@ -586,7 +609,7 @@ mod imp {
                     rss_bytes,
                     mem_pct: (rss_bytes as f64 * inv_ram_pct) as f32,
                     threads,
-                    nice: 0,
+                    nice,
                     is_protected: is_prot,
                     group_count: 1,
                 });
@@ -598,11 +621,75 @@ mod imp {
                 CloseHandle(snap);
             }
             self.prev_cpu = new_cpu;
+            self.user_cache = new_users;
             out
         }
     }
 
-    fn verify_creation_time(handle: windows_sys::Win32::Foundation::HANDLE, expected: u64) -> bool {
+    fn priority_class_to_nice(cls: u32) -> i32 {
+        match cls {
+            REALTIME_PRIORITY_CLASS => -20,
+            HIGH_PRIORITY_CLASS => -10,
+            ABOVE_NORMAL_PRIORITY_CLASS => -5,
+            BELOW_NORMAL_PRIORITY_CLASS => 5,
+            IDLE_PRIORITY_CLASS => 15,
+            _ => 0,
+        }
+    }
+
+    fn read_process_owner(hproc: HANDLE) -> Option<String> {
+        let mut token: HANDLE = null_mut();
+        if unsafe { OpenProcessToken(hproc, TOKEN_QUERY, &mut token) } == 0 || token.is_null() {
+            return None;
+        }
+        let mut needed = 0u32;
+        unsafe {
+            let _ = GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+        }
+        if needed == 0 || needed > 4096 {
+            unsafe { CloseHandle(token) };
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr() as *mut _,
+                needed,
+                &mut needed,
+            )
+        } != 0;
+        unsafe { CloseHandle(token) };
+        if !ok {
+            return None;
+        }
+        let tu = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+        let mut name = [0u16; 128];
+        let mut name_len = name.len() as u32;
+        let mut dom = [0u16; 128];
+        let mut dom_len = dom.len() as u32;
+        let mut use_kind: SID_NAME_USE = 0;
+        if unsafe {
+            LookupAccountSidW(
+                null(),
+                tu.User.Sid,
+                name.as_mut_ptr(),
+                &mut name_len,
+                dom.as_mut_ptr(),
+                &mut dom_len,
+                &mut use_kind,
+            )
+        } != 0
+            && name_len > 0
+        {
+            Some(String::from_utf16_lossy(&name[..name_len as usize]))
+        } else {
+            None
+        }
+    }
+
+    fn verify_creation_time(handle: HANDLE, expected: u64) -> bool {
         if expected == 0 {
             return true;
         }
@@ -616,10 +703,53 @@ mod imp {
         filetime_u64(c_ft) == expected
     }
 
+    struct CloseCtx {
+        target_pid: u32,
+        sent: usize,
+    }
+
+    unsafe extern "system" fn enum_close_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut CloseCtx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == ctx.target_pid
+            && IsWindowVisible(hwnd) != 0
+            && PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0
+        {
+            ctx.sent += 1;
+        }
+        1
+    }
+
     pub fn terminate_pid(entry: &ProcEntry, force: bool) -> Result<String, String> {
         if entry.pid <= 4 || entry.pid == std::process::id() as i32 || entry.is_protected {
             return Err(format!("Protected system process: {} ({})", entry.name, entry.pid));
         }
+
+        // Graceful close first when user clicked "End Task" (`force == false`)
+        if !force {
+            let h_check =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.pid as u32) };
+            if h_check.is_null() {
+                return Err(format!("Access denied or process exited (PID {})", entry.pid));
+            }
+            let same = verify_creation_time(h_check, entry.start_ticks);
+            unsafe { CloseHandle(h_check) };
+            if !same {
+                return Err(format!("Refused: PID {} was reused by another process", entry.pid));
+            }
+            let mut ctx = CloseCtx {
+                target_pid: entry.pid as u32,
+                sent: 0,
+            };
+            unsafe {
+                EnumWindows(Some(enum_close_cb), &mut ctx as *mut CloseCtx as LPARAM);
+            }
+            if ctx.sent > 0 {
+                return Ok(format!("Sent WM_CLOSE to {} (PID {})", entry.name, entry.pid));
+            }
+        }
+
         let access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
         let h = unsafe { OpenProcess(access, 0, entry.pid as u32) };
         if h.is_null() {
@@ -651,14 +781,66 @@ mod imp {
             unsafe { CloseHandle(h) };
             return Err(format!("Refused: PID {} was reused by another process", entry.pid));
         }
-        let ok = unsafe { SetPriorityClass(h, BELOW_NORMAL_PRIORITY_CLASS) } != 0;
+        let cur = unsafe { GetPriorityClass(h) };
+        let (next_cls, label) = match cur {
+            HIGH_PRIORITY_CLASS => (ABOVE_NORMAL_PRIORITY_CLASS, "Above Normal"),
+            ABOVE_NORMAL_PRIORITY_CLASS => (NORMAL_PRIORITY_CLASS, "Normal"),
+            NORMAL_PRIORITY_CLASS => (BELOW_NORMAL_PRIORITY_CLASS, "Below Normal"),
+            _ => (IDLE_PRIORITY_CLASS, "Idle"),
+        };
+        let ok = unsafe { SetPriorityClass(h, next_cls) } != 0;
         unsafe { CloseHandle(h) };
         if ok {
-            Ok(format!("{} (PID {}) -> Below Normal priority", entry.name, entry.pid))
+            Ok(format!("{} (PID {}) -> {} priority", entry.name, entry.pid, label))
         } else {
             Err(format!("Failed to change priority for PID {}", entry.pid))
         }
     }
+
+    /// Safely trims working sets of accessible non-protected user processes via Win32 `EmptyWorkingSet`.
+    pub fn trim_user_working_sets() -> (usize, u64) {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return (0, 0);
+        }
+        let mut trimmed = 0usize;
+        let mut reclaimed = 0u64;
+        let mut pe: PROCESSENTRY32W = unsafe { zeroed() };
+        pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = unsafe { Process32FirstW(snap, &mut pe) } != 0;
+        while ok {
+            let pid = pe.th32ProcessID as i32;
+            let name = wide_to_string(&pe.szExeFile);
+            if pid > 4 && !is_protected(pid, &name, "user") {
+                let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA;
+                let h = unsafe { OpenProcess(access, 0, pid as u32) };
+                if !h.is_null() {
+                    let mut before: PROCESS_MEMORY_COUNTERS = unsafe { zeroed() };
+                    before.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+                    let has_b = unsafe { GetProcessMemoryInfo(h, &mut before, before.cb) } != 0;
+                    if unsafe { EmptyWorkingSet(h) } != 0 {
+                        trimmed += 1;
+                        if has_b {
+                            let mut after: PROCESS_MEMORY_COUNTERS = unsafe { zeroed() };
+                            after.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+                            if unsafe { GetProcessMemoryInfo(h, &mut after, after.cb) } != 0 {
+                                reclaimed = reclaimed.saturating_add(
+                                    (before.WorkingSetSize as u64)
+                                        .saturating_sub(after.WorkingSetSize as u64),
+                                );
+                            }
+                        }
+                    }
+                    unsafe { CloseHandle(h) };
+                }
+            }
+            ok = unsafe { Process32NextW(snap, &mut pe) } != 0;
+        }
+        unsafe { CloseHandle(snap) };
+        (trimmed, reclaimed)
+    }
 }
 
+#[cfg(windows)]
+pub use imp::trim_user_working_sets;
 pub use imp::{lower_priority_pid, terminate_pid, ProcessScanner};

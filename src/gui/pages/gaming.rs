@@ -188,11 +188,19 @@ pub fn render(c: &mut UiCanvas<'_>, area: UiRect, state: &mut AppUiState, ctx: &
         );
     }
 
-    // Installed Steam Games Library
+    // Installed Games Library
     let lcard = UiRect::new(area.x + left_w + gap, r3_y, right_w, r3_h);
     c.draw_card(lcard, false);
     c.draw_text(
-        &format!("{} ({})", ctx.tr("Steam Library", "Библиотека Steam"), g.games.len()),
+        &format!(
+            "{} ({})",
+            if cfg!(windows) {
+                ctx.tr("Game Library (Steam/Epic/GOG)", "Игры (Steam / Epic / GOG)")
+            } else {
+                ctx.tr("Steam Library", "Библиотека Steam")
+            },
+            g.games.len()
+        ),
         lcard.x + 16.0,
         lcard.y + 12.0,
         14.0,

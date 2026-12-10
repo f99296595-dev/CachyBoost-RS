@@ -58,8 +58,17 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          .\target\release\cachyboost-rs.exe --once
-          .\target\release\cachyboost-rs.exe --screenshot "$env:TEMP\ci-smoke.png" --page 0 --scale 1.0
-          if (!(Test-Path "$env:TEMP\ci-smoke.png") -or (Get-Item "$env:TEMP\ci-smoke.png").Length -eq 0) {
-            throw "Windows smoke screenshot failed"
+          $exe = Resolve-Path ".\target\release\cachyboost-rs.exe"
+          $p1 = Start-Process -FilePath $exe -ArgumentList "--once" -Wait -PassThru -NoNewWindow
+          if ($p1.ExitCode -ne 0) {
+            throw "Windows --once failed with exit code $($p1.ExitCode)"
+          }
+          $shot = Join-Path $env:TEMP "ci-smoke.png"
+          Remove-Item -ErrorAction SilentlyContinue $shot
+          $p2 = Start-Process -FilePath $exe -ArgumentList "--screenshot", $shot, "--page", "0", "--scale", "1.0" -Wait -PassThru -NoNewWindow
+          if ($p2.ExitCode -ne 0) {
+            throw "Windows --screenshot failed with exit code $($p2.ExitCode)"
+          }
+          if (!(Test-Path $shot) -or (Get-Item $shot).Length -eq 0) {
+            throw "Windows smoke screenshot file missing or empty"
           }

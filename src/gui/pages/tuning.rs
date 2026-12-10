@@ -95,10 +95,17 @@ pub fn render_performance(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_
         p.accent_secondary,
     );
     let bw = (td.w - 42.0) * 0.5;
+    let active_low = integ.tuned_profile.to_lowercase();
     for (i, prof) in TunedProfile::ALL.iter().enumerate() {
         let bx = td.x + 16.0 + (bw + 10.0) * (i % 2) as f32;
         let by = td.y + 66.0 + 42.0 * (i / 2) as f32;
-        let is_cur = integ.tuned_profile.to_lowercase().contains(prof.tuned_name());
+        let is_cur = active_low.contains(prof.tuned_name())
+            || (cfg!(windows) && match prof {
+                TunedProfile::PowerSaver => active_low.contains("экономия"),
+                TunedProfile::Balanced => active_low.contains("сбалансирован"),
+                TunedProfile::Performance => active_low.contains("высокая производит"),
+                TunedProfile::Gaming => active_low.contains("максимальная производит"),
+            });
         c.draw_button(
             UiRect::new(bx, by, bw, 34.0),
             prof.label(lang),
@@ -107,12 +114,12 @@ pub fn render_performance(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_
         );
     }
 
-    // Scheduler card (sched_ext on Linux, NT Kernel & HAGS status on Windows)
+    // Scheduler card (sched_ext on Linux, native Windows Tuning Controls on Windows)
     let scx = UiRect::new(area.x + half_w + gap, r2_y, half_w, r2_h);
     c.draw_card(scx, false);
     if cfg!(windows) {
         c.draw_text(
-            ctx.tr("Windows Kernel & GPU Scheduling", "Планировщик ядра Windows и GPU"),
+            ctx.tr("Windows Gaming & Memory Tuning", "Тюнинг Windows (Игры и ОЗУ)"),
             scx.x + 16.0,
             scx.y + 12.0,
             14.0,
@@ -120,34 +127,46 @@ pub fn render_performance(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_
             p.text_primary,
         );
         c.draw_text(
-            &format!("{}  ·  {}", integ.scx_current, ctx.frame.system.kernel),
+            &format!(
+                "{}  ·  Game Mode: {}",
+                integ.scx_current,
+                if integ.ananicy_active { "ON" } else { "OFF" },
+            ),
             scx.x + 16.0,
-            scx.y + 40.0,
+            scx.y + 36.0,
             12.0,
-            true,
+            false,
             p.accent_primary,
         );
-        c.draw_text(
-            ctx.tr(
-                "Windows NT thread scheduler + WDDM GPU scheduling (HAGS).",
-                "Планировщик потоков NT + аппаратное планирование GPU (HAGS).",
-            ),
-            scx.x + 16.0,
-            scx.y + 72.0,
-            11.5,
-            false,
-            p.text_secondary,
+        let wbw = (scx.w - 42.0) * 0.5;
+        let gm_lbl = if integ.ananicy_active {
+            ctx.tr("Game Mode: ON", "Игровой режим: ВКЛ")
+        } else {
+            ctx.tr("Game Mode: OFF", "Игровой режим: ВЫКЛ")
+        };
+        c.draw_button(
+            UiRect::new(scx.x + 16.0, scx.y + 66.0, wbw, 34.0),
+            gm_lbl,
+            ButtonStyle::toggle_if(integ.ananicy_active, !cfg.safe_mode),
+            Some(Action::SwitchScx("win_game_mode".into())),
         );
-        c.draw_text(
-            ctx.tr(
-                "Switch Power Plans on the left or configure Game Mode in Windows Settings.",
-                "Переключайте схемы питания слева или откройте Игровой режим Windows.",
-            ),
-            scx.x + 16.0,
-            scx.y + 96.0,
-            11.5,
-            false,
-            p.text_muted,
+        c.draw_button(
+            UiRect::new(scx.x + 26.0 + wbw, scx.y + 66.0, wbw, 34.0),
+            ctx.tr("Trim RAM (Free)", "Очистить ОЗУ (Trim)"),
+            ButtonStyle::normal_if(!cfg.safe_mode),
+            Some(Action::SwitchScx("win_trim_ram".into())),
+        );
+        c.draw_button(
+            UiRect::new(scx.x + 16.0, scx.y + 108.0, wbw, 34.0),
+            ctx.tr("Graphics / HAGS", "Графика / HAGS"),
+            ButtonStyle::Normal,
+            Some(Action::SwitchScx("win_settings_gpu".into())),
+        );
+        c.draw_button(
+            UiRect::new(scx.x + 26.0 + wbw, scx.y + 108.0, wbw, 34.0),
+            ctx.tr("Game Mode Settings", "Настройки Game Mode"),
+            ButtonStyle::Normal,
+            Some(Action::SwitchScx("win_settings_game".into())),
         );
     } else {
         c.draw_text("CachyOS sched_ext (scxctl)", scx.x + 16.0, scx.y + 12.0, 14.0, true, p.text_primary);
@@ -264,7 +283,7 @@ pub fn render_performance(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_
     );
     let mut ey = ext.y + 44.0;
     let lstat = if cfg!(windows) {
-        if integ.lactd_active { "MSI Afterburner" } else { "Task Manager" }
+        if integ.lactd_active { "GPU Suite Detected" } else { "Task Manager" }
     } else if integ.lactd_active {
         "lactd: active"
     } else if integ.lact_installed {

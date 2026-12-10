@@ -83,6 +83,7 @@ impl SystemTopic {
     }
 }
 
+#[cfg(unix)]
 fn run_cmd(bin: &str, args: &[&str]) -> (i32, String) {
     run_cmd_secs(bin, args, 30)
 }
@@ -438,49 +439,102 @@ fn inspect_snapshots(use_polkit: bool, lang: Lang) -> String {
 
 #[cfg(windows)]
 pub fn inspect_startup(lang: Lang) -> String {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use crate::telemetry::windows::reg_enum_string_values;
+
     let mut lines = vec![lang
-        .tr("=== Windows Startup (Registry Run) ===", "=== Автозагрузка Windows (Реестр Run) ===")
+        .tr(
+            "=== Windows Startup Apps (Direct Win32 Registry) ===",
+            "=== Автозагрузка Windows (прямое чтение реестра) ===",
+        )
         .into()];
 
-    for (label, key) in [
-        ("HKCU", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"),
-        ("HKLM", r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run"),
+    for (label, root, key) in [
+        ("HKCU", HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run"),
+        ("HKLM", HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run"),
+        (
+            "WOW64",
+            HKEY_LOCAL_MACHINE,
+            r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+        ),
     ] {
-        let (_, out) = run_cmd("reg", &["query", key]);
-        let mut any = false;
-        for l in out.lines().map(str::trim) {
-            if l.contains("REG_SZ") || l.contains("REG_EXPAND_SZ") {
-                lines.push(format!("  [{}] {}", label, l));
-                any = true;
-            }
-        }
-        if !any {
+        let entries = reg_enum_string_values(root, key);
+        if entries.is_empty() {
             lines.push(format!("  [{}] —", label));
+        } else {
+            for (name, val) in entries.into_iter().take(25) {
+                lines.push(format!("  [{}] {}  ->  {}", label, name, val));
+            }
         }
     }
 
     lines.push(String::new());
     lines.push(
-        lang.tr("=== Startup Folder ===", "=== Папка автозагрузки ===")
+        lang.tr("=== Startup Folders (User & Common) ===", "=== Папки автозагрузки ===")
             .into(),
     );
-    let startup_dir = crate::security::config_base_dir()
+    let user_startup = crate::security::config_base_dir()
         .join("Microsoft")
         .join("Windows")
         .join("Start Menu")
         .join("Programs")
         .join("Startup");
+    let common_startup = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join("StartUp");
+
     let mut found = 0usize;
-    if let Ok(rd) = fs::read_dir(&startup_dir) {
-        for e in rd.flatten().take(20) {
-            lines.push(format!("  {}", e.file_name().to_string_lossy()));
-            found += 1;
+    for (tag, dir) in [("User", user_startup), ("All", common_startup)] {
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for e in rd.flatten().take(20) {
+                let fname = e.file_name().to_string_lossy().into_owned();
+                if fname.eq_ignore_ascii_case("desktop.ini") {
+                    continue;
+                }
+                lines.push(format!("  [{}] {}", tag, fname));
+                found += 1;
+            }
         }
     }
     if found == 0 {
         lines.push("  —".into());
     }
     lines.join("\n")
+}
+
+#[cfg(windows)]
+fn strip_ansi_and_spinners(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        // Keep only the final carriage-return segment (drops winget progress bar frames)
+        let seg = line.rsplit('\r').next().unwrap_or(line);
+        let mut clean = String::with_capacity(seg.len());
+        let mut chars = seg.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    for nc in chars.by_ref() {
+                        if ('@'..='~').contains(&nc) {
+                            break;
+                        }
+                    }
+                }
+            } else if !c.is_control() || c == '\t' {
+                clean.push(c);
+            }
+        }
+        let trimmed = clean.trim();
+        if !trimmed.is_empty() && !matches!(trimmed, "-" | "\\" | "|" | "/") {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 #[cfg(windows)]
@@ -502,10 +556,13 @@ fn inspect_repo_updates(lang: Lang) -> String {
         return format!("{} (code {})", lang.tr("winget failed", "Ошибка winget"), code);
     }
     let mut res = vec![lang
-        .tr("=== Available Windows Package Updates (winget) ===", "=== Доступные обновления пакетов (winget) ===")
+        .tr(
+            "=== Available Windows Package Updates (winget) ===",
+            "=== Доступные обновления пакетов (winget) ===",
+        )
         .into()];
     res.push(String::new());
-    for l in out.lines().filter(|l| !l.trim().is_empty()).take(50) {
+    for l in strip_ansi_and_spinners(&out).into_iter().take(50) {
         res.push(format!("  {}", l));
     }
     res.join("\n")
@@ -515,7 +572,10 @@ fn inspect_repo_updates(lang: Lang) -> String {
 fn inspect_aur_updates_report(lang: Lang) -> String {
     let (_, out) = run_cmd_secs("powercfg", &["/list"], 10);
     let mut res = vec![lang
-        .tr("=== Windows Power Plans (powercfg /list) ===", "=== Схемы электропитания Windows (powercfg /list) ===")
+        .tr(
+            "=== Windows Power Plans (powercfg /list) ===",
+            "=== Схемы электропитания Windows (powercfg /list) ===",
+        )
         .into()];
     res.push(String::new());
     for l in out.lines() {
@@ -528,49 +588,94 @@ fn inspect_aur_updates_report(lang: Lang) -> String {
 
 #[cfg(windows)]
 fn inspect_maintenance(action: MaintAction, lang: Lang) -> String {
+    use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
+    use crate::telemetry::windows::reg_read_string;
+
     let local = cache_base_dir();
     match action {
         MaintAction::Cache => {
-            let temp = std::env::temp_dir();
-            let dirs = if temp.is_dir() { vec![temp] } else { Vec::new() };
+            let dirs = [std::env::temp_dir(), PathBuf::from(r"C:\Windows\Temp")]
+                .into_iter()
+                .filter(|d| d.is_dir())
+                .collect::<Vec<_>>();
             summarize_cache_dirs(
                 &dirs,
-                lang.tr("=== Windows User Temp Directory ===", "=== Временные файлы пользователя (%TEMP%) ==="),
-                lang.tr("Temp directory not found.", "Временная папка не найдена."),
+                lang.tr("=== Windows Temporary Files ===", "=== Временные файлы Windows ==="),
+                lang.tr("Temp directories not found.", "Временные папки не найдены."),
                 lang,
             )
         }
         MaintAction::Orphans => {
             let dirs = [
                 PathBuf::from(r"C:\Windows\SoftwareDistribution\Download"),
-                local.join("Temp"),
+                local.join("CrashDumps"),
+                PathBuf::from(r"C:\Windows\Minidump"),
             ]
             .into_iter()
             .filter(|d| d.is_dir())
             .collect::<Vec<_>>();
             summarize_cache_dirs(
                 &dirs,
-                lang.tr("=== Windows Update & Temp Caches ===", "=== Кэш Windows Update и Temp ==="),
-                lang.tr("No caches accessible.", "Кэши не найдены."),
+                lang.tr(
+                    "=== Windows Update Cache & Crash Dumps ===",
+                    "=== Кэш Windows Update и дампы сбоев ===",
+                ),
+                lang.tr("No update caches or crash dumps found.", "Кэши обновлений и дампы не найдены."),
                 lang,
             )
         }
         MaintAction::Shaders => {
-            let dirs = [
+            let mut dirs = vec![
                 local.join("D3DSCache"),
                 local.join("NVIDIA").join("DXCache"),
+                local.join("NVIDIA").join("GLCache"),
                 local.join("AMD").join("DxCache"),
-                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\shadercache"),
-            ]
-            .into_iter()
-            .filter(|d| d.is_dir())
-            .collect::<Vec<_>>();
+                local.join("AMD").join("GLCache"),
+                local.join("Intel").join("ShaderCache"),
+            ];
+            if let Some(sp) = reg_read_string(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath")
+            {
+                dirs.push(PathBuf::from(sp.replace('/', "\\")).join("steamapps").join("shadercache"));
+            } else {
+                dirs.push(PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\shadercache"));
+            }
+            let dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| d.is_dir()).collect();
             summarize_cache_dirs(
                 &dirs,
-                lang.tr("=== DirectX / GPU / Steam Shader Caches ===", "=== Кэш шейдеров DirectX / GPU / Steam ==="),
+                lang.tr(
+                    "=== DirectX / NVIDIA / AMD / Intel / Steam Shader Caches ===",
+                    "=== Кэш шейдеров DirectX / NVIDIA / AMD / Intel / Steam ===",
+                ),
                 lang.tr("No GPU/Steam shader caches found.", "Кэши шейдеров не найдены."),
                 lang,
             )
+        }
+    }
+}
+
+#[cfg(windows)]
+fn clean_temp_recursive(dir: &Path, depth: usize, removed: &mut usize, freed: &mut u64) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            let sz = meta.len();
+            if fs::remove_file(&p).is_ok() {
+                *removed += 1;
+                *freed = freed.saturating_add(sz);
+            }
+        } else if meta.is_dir() {
+            clean_temp_recursive(&p, depth + 1, removed, freed);
+            let _ = fs::remove_dir(&p);
         }
     }
 }
@@ -580,23 +685,7 @@ fn clean_cache_action(lang: Lang) -> String {
     let temp = std::env::temp_dir();
     let mut removed = 0usize;
     let mut freed = 0u64;
-    if let Ok(rd) = fs::read_dir(&temp) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if let Ok(meta) = fs::symlink_metadata(&p) {
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
-                if meta.is_file() {
-                    let sz = meta.len();
-                    if fs::remove_file(&p).is_ok() {
-                        removed += 1;
-                        freed = freed.saturating_add(sz);
-                    }
-                }
-            }
-        }
-    }
+    clean_temp_recursive(&temp, 0, &mut removed, &mut freed);
     format!(
         "{}: {} ({})",
         lang.tr("Cleaned %TEMP% files", "Удалено файлов из %TEMP%"),
@@ -607,16 +696,103 @@ fn clean_cache_action(lang: Lang) -> String {
 
 #[cfg(windows)]
 fn inspect_snapshots(_use_polkit: bool, lang: Lang) -> String {
-    let (_, out) = run_cmd_secs("systeminfo", &[], 20);
-    let mut res = vec![lang
-        .tr("=== Windows System Information ===", "=== Сведения о системе Windows ===")
-        .into()];
-    res.push(String::new());
-    for l in out.lines().take(35) {
-        if !l.trim().is_empty() {
-            res.push(format!("  {}", l));
-        }
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use crate::telemetry::windows::{reg_read_string, reg_read_u64};
+
+    let nt_key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let mut product = reg_read_string(HKEY_LOCAL_MACHINE, nt_key, "ProductName")
+        .unwrap_or_else(|| "Windows".into());
+    let disp = reg_read_string(HKEY_LOCAL_MACHINE, nt_key, "DisplayVersion").unwrap_or_default();
+    let build = reg_read_string(HKEY_LOCAL_MACHINE, nt_key, "CurrentBuildNumber").unwrap_or_default();
+    let ubr = reg_read_u64(HKEY_LOCAL_MACHINE, nt_key, "UBR").unwrap_or(0);
+    if build.parse::<u32>().unwrap_or(0) >= 22000 && product.contains("Windows 10") {
+        product = product.replace("Windows 10", "Windows 11");
     }
+
+    let bios_key = r"HARDWARE\DESCRIPTION\System\BIOS";
+    let bios_vendor =
+        reg_read_string(HKEY_LOCAL_MACHINE, bios_key, "BIOSVendor").unwrap_or_else(|| "N/A".into());
+    let bios_ver =
+        reg_read_string(HKEY_LOCAL_MACHINE, bios_key, "BIOSVersion").unwrap_or_else(|| "N/A".into());
+    let bios_date =
+        reg_read_string(HKEY_LOCAL_MACHINE, bios_key, "BIOSReleaseDate").unwrap_or_default();
+    let board_mfg =
+        reg_read_string(HKEY_LOCAL_MACHINE, bios_key, "BaseBoardManufacturer").unwrap_or_default();
+    let board_prod =
+        reg_read_string(HKEY_LOCAL_MACHINE, bios_key, "BaseBoardProduct").unwrap_or_default();
+    let sys_prod =
+        reg_read_string(HKEY_LOCAL_MACHINE, bios_key, "SystemProductName").unwrap_or_default();
+
+    let secure_boot = reg_read_u64(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\SecureBoot\State",
+        "UEFISecureBootEnabled",
+    );
+    let hags = reg_read_u64(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+        "HwSchMode",
+    ) == Some(2);
+    let game_mode = reg_read_u64(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\GameBar",
+        "AutoGameModeEnabled",
+    ) != Some(0);
+    let hvci = reg_read_u64(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
+        "Enabled",
+    ) == Some(1);
+
+    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".into());
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
+    let plan = crate::integrations::active_windows_power_plan_name();
+
+    let mut res = vec![
+        lang.tr(
+            "=== Windows OS, Firmware & Gaming Platform Info (Direct Win32) ===",
+            "=== Сведения о Windows, прошивке и игровой платформе (Win32) ===",
+        )
+        .to_string(),
+        String::new(),
+        format!("  OS Edition:     {} {} (Build {}.{})", product, disp, build, ubr),
+        format!("  Computer/User:  {} / {}", host, user),
+        format!("  Power Plan:     {}", plan),
+        String::new(),
+        lang.tr("=== Motherboard & UEFI/BIOS ===", "=== Материнская плата и UEFI/BIOS ===")
+            .to_string(),
+        format!(
+            "  Board:          {} {} {}",
+            board_mfg.trim(),
+            board_prod.trim(),
+            if sys_prod.is_empty() { String::new() } else { format!("({})", sys_prod.trim()) }
+        ),
+        format!("  BIOS:           {} · {} ({})", bios_vendor, bios_ver, bios_date),
+        String::new(),
+        lang.tr("=== Gaming & Security Flags ===", "=== Игровые и системные флаги ===")
+            .to_string(),
+        format!(
+            "  Windows Game Mode:   {}",
+            if game_mode { "Enabled" } else { "Disabled" }
+        ),
+        format!(
+            "  GPU HAGS (WDDM):     {}",
+            if hags { "Enabled (HwSchMode=2)" } else { "Disabled / Default" }
+        ),
+        format!(
+            "  UEFI Secure Boot:    {}",
+            match secure_boot {
+                Some(1) => "Enabled",
+                Some(0) => "Disabled",
+                _ => "Unavailable / Legacy BIOS",
+            }
+        ),
+        format!(
+            "  Core Isolation HVCI: {}",
+            if hvci { "Enabled" } else { "Disabled" }
+        ),
+    ];
+    res.push(String::new());
     res.join("\n")
 }
 
@@ -638,12 +814,22 @@ fn summarize_cache_dirs(dirs: &[PathBuf], title: &str, empty_msg: &str, lang: La
 }
 
 pub fn build_spec_card(f: &TelemetryFrame, cfg: &AppConfig) -> String {
-    let zram = f
-        .mem
-        .zram
-        .as_ref()
-        .map(|z| format!("{} ({:.2}x)", z.algo, z.ratio))
-        .unwrap_or_else(|| "none".into());
+    let mem_extra = if cfg!(windows) {
+        format!(
+            "Pagefile: {} / {} ({:.1}%)",
+            fmt_bytes(f.mem.swap_used),
+            fmt_bytes(f.mem.swap_total),
+            f.mem.swap_pct
+        )
+    } else {
+        let zram = f
+            .mem
+            .zram
+            .as_ref()
+            .map(|z| format!("{} ({:.2}x)", z.algo, z.ratio))
+            .unwrap_or_else(|| "none".into());
+        format!("ZRAM: {}", zram)
+    };
     format!(
         "=== CachyBoost-RS System Spec Card ===\n\
          OS:       {} ({})\n\
@@ -651,7 +837,7 @@ pub fn build_spec_card(f: &TelemetryFrame, cfg: &AppConfig) -> String {
          Uptime:   {}\n\
          CPU:      {} ({}C/{}T) @ {} | {} | Sched: {}\n\
          GPU:      {} ({}) | VRAM {} / {} | {}\n\
-         Memory:   {} / {} ({:.1}%) | ZRAM: {}\n\
+         Memory:   {} / {} ({:.1}%) | {}\n\
          Storage:  {} / {} ({:.1}%)\n\
          Network:  {} ({})\n\
          Profile:  {} | Gov {} ({})\n",
@@ -673,7 +859,7 @@ pub fn build_spec_card(f: &TelemetryFrame, cfg: &AppConfig) -> String {
         fmt_bytes(f.mem.used),
         fmt_bytes(f.mem.total),
         f.mem.percent_used,
-        zram,
+        mem_extra,
         fmt_bytes(f.storage.root_used),
         fmt_bytes(f.storage.root_total),
         f.storage.root_pct,

@@ -238,6 +238,67 @@ impl GuiApp {
         }
     }
 
+    #[cfg(windows)]
+    pub(super) fn sync_win32_window_theme(&self) {
+        use std::ffi::c_void;
+        use std::mem::size_of;
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWA_BORDER_COLOR,
+            DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+        };
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        let Some(window) = &self.window else { return };
+        let Ok(handle) = window.window_handle() else { return };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = win32.hwnd.get() as HWND;
+        let p = get_palette(&self.cfg.theme);
+
+        // Dark mode titlebar for dark themes, light titlebar for light themes
+        let lum = (p.bg_main.0 as u32 * 299 + p.bg_main.1 as u32 * 587 + p.bg_main.2 as u32 * 114)
+            / 1000;
+        let dark: i32 = if lum < 128 { 1 } else { 0 };
+        // Win32 COLORREF is 0x00BBGGRR
+        let caption_rgb: u32 =
+            ((p.bg_sidebar.2 as u32) << 16) | ((p.bg_sidebar.1 as u32) << 8) | (p.bg_sidebar.0 as u32);
+        let border_rgb: u32 =
+            ((p.border.2 as u32) << 16) | ((p.border.1 as u32) << 8) | (p.border.0 as u32);
+        let corner_pref: i32 = match self.cfg.corner_style {
+            crate::config::CornerStyle::Rounded => DWMWCP_ROUND,
+            crate::config::CornerStyle::Sharp => DWMWCP_DONOTROUND,
+        };
+
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                &dark as *const i32 as *const c_void,
+                size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR as u32,
+                &caption_rgb as *const u32 as *const c_void,
+                size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR as u32,
+                &border_rgb as *const u32 as *const c_void,
+                size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                &corner_pref as *const i32 as *const c_void,
+                size_of::<i32>() as u32,
+            );
+        }
+    }
+
     pub(super) fn spawn_probe_integrations(&mut self) {
         self.integ_loaded = true;
         self.integ_gen += 1;
@@ -488,6 +549,8 @@ impl ApplicationHandler for GuiApp {
         self.window = Some(window);
         self._context = Some(context);
         self.surface = Some(surface);
+        #[cfg(windows)]
+        self.sync_win32_window_theme();
         crate::security::trim_heap();
     }
 

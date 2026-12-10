@@ -248,7 +248,7 @@ pub fn probe_gaming_ecosystem() -> GamingEcosystem {
 #[cfg(windows)]
 pub fn probe_gaming_ecosystem() -> GamingEcosystem {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-    use crate::telemetry::windows::{reg_read_string, reg_read_u64};
+    use crate::telemetry::windows::{reg_enum_subkeys, reg_read_string, reg_read_u64};
 
     let mut steam_candidates = Vec::new();
     if let Some(p) = reg_read_string(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath") {
@@ -260,12 +260,39 @@ pub fn probe_gaming_ecosystem() -> GamingEcosystem {
 
     let steam_root = steam_candidates.into_iter().find(|p| p.is_dir());
     let steam_installed = steam_root.is_some();
-    let steam_state = if steam_installed {
-        "Installed".into()
+    let steam_running = is_proc_running_windows(&["steam.exe", "steamwebhelper.exe"]);
+    let steam_state = if !steam_installed {
+        "Not detected"
+    } else if steam_running {
+        "Running"
     } else {
-        "Not detected".into()
-    };
-    let games = steam_root.as_deref().map(scan_steam_games).unwrap_or_default();
+        "Installed (Idle)"
+    }
+    .to_string();
+
+    let mut games = steam_root.as_deref().map(scan_steam_games).unwrap_or_default();
+    let mut seen_names: HashSet<String> = games.iter().map(|g| g.name.to_lowercase()).collect();
+
+    // Read-only Epic Games Store manifest scan
+    for eg in scan_epic_games_windows() {
+        if seen_names.insert(eg.name.to_lowercase()) {
+            games.push(eg);
+        }
+    }
+    // Read-only GOG Galaxy Registry scan
+    for key in reg_enum_subkeys(HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\GOG.com\Games") {
+        let sub = format!(r"SOFTWARE\WOW6432Node\GOG.com\Games\{}", key);
+        if let Some(name) = reg_read_string(HKEY_LOCAL_MACHINE, &sub, "gameName") {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && seen_names.insert(trimmed.to_lowercase()) {
+                games.push(SteamGame {
+                    app_id: format!("GOG-{}", key),
+                    name: format!("{} [GOG]", trimmed),
+                });
+            }
+        }
+    }
+    games.sort_by_key(|g| g.name.to_lowercase());
 
     // Windows Game Mode (HKCU\Software\Microsoft\GameBar\AutoGameModeEnabled)
     let gm_val = reg_read_u64(
@@ -279,21 +306,32 @@ pub fn probe_gaming_ecosystem() -> GamingEcosystem {
         _ => "Enabled (Windows)".into(),
     };
 
-    // Hardware-Accelerated GPU Scheduling + RTSS / MSI Afterburner detection
+    // Hardware-Accelerated GPU Scheduling + RTSS / Afterburner / NVIDIA / AMD Overlay detection
     let rtss = Path::new(r"C:\Program Files (x86)\RivaTuner Statistics Server\RTSS.exe").is_file();
     let afterburner =
         Path::new(r"C:\Program Files (x86)\MSI Afterburner\MSIAfterburner.exe").is_file();
+    let nv_app =
+        Path::new(r"C:\Program Files\NVIDIA Corporation\NVIDIA App\CEF\NVIDIA App.exe").is_file()
+            || Path::new(
+                r"C:\Program Files\NVIDIA Corporation\NVIDIA GeForce Experience\NVIDIA GeForce Experience.exe",
+            )
+            .is_file();
+    let amd_adrenalin = Path::new(r"C:\Program Files\AMD\CNext\CNext\RadeonSoftware.exe").is_file();
     let hags = reg_read_u64(
         HKEY_LOCAL_MACHINE,
         r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
         "HwSchMode",
     ) == Some(2);
 
-    let mangohud_installed = rtss || afterburner || hags;
+    let mangohud_installed = rtss || afterburner || nv_app || amd_adrenalin || hags;
     let mangohud_version = if rtss {
         "RTSS Overlay".into()
     } else if afterburner {
         "MSI Afterburner".into()
+    } else if nv_app {
+        "NVIDIA Overlay".into()
+    } else if amd_adrenalin {
+        "AMD Adrenalin".into()
     } else if hags {
         "HAGS: Enabled".into()
     } else {
@@ -310,6 +348,87 @@ pub fn probe_gaming_ecosystem() -> GamingEcosystem {
         mangohud_has_conf: hags,
         games,
     }
+}
+
+#[cfg(windows)]
+fn is_proc_running_windows(names: &[&str]) -> bool {
+    use std::mem::{size_of, zeroed};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let mut found = false;
+    let mut pe: PROCESSENTRY32W = unsafe { zeroed() };
+    pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut ok = unsafe { Process32FirstW(snap, &mut pe) } != 0;
+    while ok {
+        let exe = crate::telemetry::windows::wide_to_string(&pe.szExeFile).to_lowercase();
+        if names.iter().any(|&n| n == exe) {
+            found = true;
+            break;
+        }
+        ok = unsafe { Process32NextW(snap, &mut pe) } != 0;
+    }
+    unsafe { CloseHandle(snap) };
+    found
+}
+
+#[cfg(windows)]
+fn scan_epic_games_windows() -> Vec<SteamGame> {
+    let base = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    let dir = base
+        .join("Epic")
+        .join("EpicGamesLauncher")
+        .join("Data")
+        .join("Manifests");
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten().take(128) {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("item") {
+            continue;
+        }
+        let Ok(txt) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if txt.contains("\"bIsIncompleteInstall\": true") {
+            continue;
+        }
+        let mut display_name = String::new();
+        let mut app_id = String::new();
+        for line in txt.lines().map(str::trim) {
+            if line.starts_with("\"DisplayName\"") {
+                if let Some(v) = extract_second_quoted(line) {
+                    display_name = v;
+                }
+            } else if line.starts_with("\"AppName\"") {
+                if let Some(v) = extract_second_quoted(line) {
+                    app_id = v;
+                }
+            }
+        }
+        if !display_name.is_empty() && !display_name.starts_with("Unreal Engine") {
+            out.push(SteamGame {
+                app_id: if app_id.is_empty() {
+                    "EPIC".into()
+                } else {
+                    format!("EPIC-{}", app_id.chars().take(10).collect::<String>())
+                },
+                name: format!("{} [Epic]", display_name),
+            });
+        }
+    }
+    out
 }
 
 pub fn build_launch_command(

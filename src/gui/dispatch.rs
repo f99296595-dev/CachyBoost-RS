@@ -37,6 +37,8 @@ impl GuiApp {
             Action::SelectTheme(id) => {
                 self.cfg.theme = id.to_string();
                 self.cfg.save();
+                #[cfg(windows)]
+                self.sync_win32_window_theme();
             }
             Action::SelectSurface(style) => {
                 self.cfg.surface_style = style;
@@ -45,6 +47,8 @@ impl GuiApp {
             Action::SelectCorner(corner) => {
                 self.cfg.corner_style = corner;
                 self.cfg.save();
+                #[cfg(windows)]
+                self.sync_win32_window_theme();
             }
             Action::ToggleDensity => {
                 self.cfg.compact_density = !self.cfg.compact_density;
@@ -118,13 +122,14 @@ impl GuiApp {
                 });
             }
             Action::SwitchScx(sched) => {
-                if self.cfg.safe_mode {
+                let is_readonly_settings = cfg!(windows) && sched.starts_with("win_settings_");
+                if self.cfg.safe_mode && !is_readonly_settings {
                     return;
                 }
                 let tx = self.tx.clone();
                 thread::spawn(move || {
                     let msg = switch_scx(&sched).unwrap_or_else(|e| e);
-                    let _ = tx.send(WorkerMsg::Toast(msg, true));
+                    let _ = tx.send(WorkerMsg::Toast(msg, !is_readonly_settings));
                 });
             }
             Action::SetDisplayMode(output, mode_id) => {
@@ -136,7 +141,9 @@ impl GuiApp {
             }
             Action::LaunchLact => {
                 launch_lact();
-                self.set_toast("Launched LACT".into());
+                self.set_toast(
+                    if cfg!(windows) { "Launched GPU Tool" } else { "Launched LACT" }.into(),
+                );
             }
             Action::RefreshIntegrations => {
                 self.spawn_probe_integrations();
@@ -241,6 +248,8 @@ impl GuiApp {
                 let next = next_palette(&self.cfg.theme);
                 self.cfg.theme = next.id.to_string();
                 self.cfg.save();
+                #[cfg(windows)]
+                self.sync_win32_window_theme();
                 self.set_toast(format!("Theme: {}", next.label));
             }
             Action::CycleSurface => {

@@ -18,10 +18,10 @@
 | **Terminal TUI** (`--tui`) | **~2.5 MiB** | **<0.02% total** | **~3.4 MiB** |
 | **One-shot CLI** (`--once`) | **~2.3 MiB** | ~1 ms sweep | **~3.4 MiB** |
 
-- **Zero-Copy Direct HiDPI Rendering**: `tiny-skia` renders directly into `softbuffer`'s Wayland `wl_shm`, X11 SHM, or Win32 GDI surface at native physical resolution with `fontdue` typography and vector icons.
+- **Zero-Copy Direct HiDPI Rendering**: `tiny-skia` renders directly into `softbuffer`'s Wayland `wl_shm`, X11 SHM, or Win32 GDI surface at native physical resolution with `fontdue` typography and vector icons. On **Windows 10/11**, `build.rs` embeds a native `.ico` executable icon, `PerMonitorV2` HiDPI manifest & version metadata, and DWM dynamically syncs Dark Title Bar, Caption Color, and Rounded/Sharp corners to your active theme!
 - **Native OS APIs (No Polling Subprocesses)**:
   - **Linux**: direct `/proc`, `/sys`, `hwmon`, DRM, `statvfs`, `pidfd_open`, `kscreen-doctor`, `scxctl`, `tuned-adm`.
-  - **Windows**: direct Win32/NT/PDH/IP Helper APIs (`NtQuerySystemInformation`, `CallNtPowerInformation`, `PdhAddEnglishCounterW`, `GlobalMemoryStatusEx`, `GetIfTable2`, `CreateToolhelp32Snapshot`, `ChangeDisplaySettingsExW`, `powercfg`).
+  - **Windows**: direct Win32/NT/PDH/NVML/WLAN/Storage-IOCTL APIs — dynamic **NVIDIA NVML** (`nvml.dll`: GPU temp, core/mem clocks, power W, fan %, P-state, 64-bit VRAM), Task-Manager-accurate PDH GPU/Turbo Boost clocks & ACPI thermal zones, `IOCTL_STORAGE_QUERY_PROPERTY` real NVMe/SSD/HDD models + per-volume R/W throughput, `SystemBatteryState` live battery Watts & Wh, dynamic `wlanapi.dll` Wi-Fi dBm, `PowerGetActiveScheme`, `ChangeDisplaySettingsExW`, `OpenProcessToken` real process owners, graceful `WM_CLOSE`, `EmptyWorkingSet` RAM trimmer, and Action Center notifications!
 - **Zero Idle Hover Waste**: smart hitbox dirty-tracking means moving the mouse over static areas triggers **0 redraws/sec**, and hiding/minimizing the window pauses rendering completely.
 
 ---
@@ -33,12 +33,12 @@
 3. **GPU**: AMD/Intel/NVIDIA telemetry — Linux DRM (clocks, VRAM/GTT, temp, power, fan, **LACT**) & Windows WDDM/PDH (utilization, Dedicated VRAM & Shared memory, **MSI Afterburner / Task Manager**).
 4. **Memory**: multi-segment composition bar (`Active Used / Cache / Buffers / Free`), Swap / Windows Pagefile I/O, Linux ZRAM compression ratio, and history charts.
 5. **Storage**: drives & volumes (Btrfs-deduplicated partitions on Linux; NTFS/FAT logical volumes on Windows), NVMe temperatures (Linux), and live Read/Write I/O charts.
-6. **Processes**: native `/proc` (Linux) & `ToolHelp32` (Windows) scanner, live search, `Group by App`, `Pause (Space)`, sortable columns, **right-click context menu**, **Selected Process Inspector** (`PPID`, disk `I/O`, executable path / `cmdline`), and PID-reuse-safe termination & priority lowering.
-7. **Gaming Hub**: Steam library scanner (`appmanifest_*.acf`, Registry on Windows), GameMode / Windows Game Mode, MangoHud / HAGS & RTSS detection, 1-click presets, Launch Options builder, and native clipboard copy.
-8. **Performance**: Safe Monitoring Mode lock, TuneD / Windows Power Plans (`Power Saver`, `Balanced`, `High/Ultimate Performance`), CachyOS `sched_ext` (`scxctl`), instant Display Refresh Rate switching (`kscreen-doctor` on KDE, `ChangeDisplaySettingsExW` on Windows), LACT / MSI Afterburner.
+6. **Processes**: native `/proc` (Linux) & `ToolHelp32` + `OpenProcessToken` (Windows) scanner with real owners & priority classes, live search, `Group by App`, `Pause (Space)`, sortable columns, **right-click context menu**, **Selected Process Inspector** (`PPID`, disk `I/O`, executable path / `cmdline`), graceful `WM_CLOSE` vs Force Kill (`TerminateProcess`), and PID-reuse guards.
+7. **Gaming Hub**: multi-store read-only library scanner (**Steam**, **Epic Games**, **GOG Galaxy** on Windows; Steam on Linux), live running state, GameMode / Windows Game Mode, MangoHud / RTSS / Afterburner / NVIDIA Overlay / AMD Adrenalin / HAGS detection, 1-click presets, Launch Options builder, and native clipboard copy.
+8. **Performance**: Safe Monitoring Mode lock, TuneD / Windows Power Plans (`Power Saver`, `Balanced`, `High/Ultimate Performance` with auto-duplication), CachyOS `sched_ext` (`scxctl`), **Windows 1-click Game Mode toggle & `EmptyWorkingSet` RAM Trimmer**, instant Display Refresh Rate switching (`kscreen-doctor` on KDE, `CDS_TEST`-validated `ChangeDisplaySettingsExW` on Windows), LACT / MSI Afterburner / Adrenalin / NVIDIA App.
 9. **System**:
    - **Linux**: Startup & `systemd-analyze`, Repo (`checkupdates`) + AUR (`paru`/`yay`) updates, Maintenance (`paccache`, orphans, shader caches, Polkit cleanup), Btrfs Snapshots (`snapper`/`timeshift`).
-   - **Windows**: Startup apps (Registry Run + Startup folders), `winget upgrade`, Temp / Windows Update / DirectX+NVIDIA+AMD+Steam shader caches, safe `%TEMP%` cleanup, and OS info.
+   - **Windows**: zero-subprocess UTF-8 Registry Startup inspector (`HKCU`/`HKLM`/`WOW64` + folders), cleaned `winget upgrade`, Temp / Update / CrashDumps / DirectX+NVIDIA+AMD+Intel+Steam shader caches, recursive `%TEMP%` cleanup, and instant Win32 OS / BIOS / Motherboard / Secure Boot / HVCI / HAGS info.
 10. **Benchmarks**: native Rust CPU 1T, CPU MT, Memory Stream, and private-cache Storage I/O benchmarks + 1-click **Run All Suite** & clipboard copy.
 11. **Diagnostics**: real-time health audit, live `hwmon` / Windows system sensors panel, Spec Card copy, and `.txt` report export.
 12. **Settings (`Appearance & Design`)**: 8 visual theme swatches, `Classic` / `Liquid Glass` / `Flat Minimal`, `Rounded` / `Sharp`, `Standard` / `Compact` density, `RU`/`EN`, `°C`/`°F`, poll rate, alerts, and 1-click **KDE App Menu / Windows Start Menu** shortcut installer.

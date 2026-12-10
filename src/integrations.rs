@@ -253,25 +253,56 @@ pub fn set_display_mode(output: &str, mode_id: &str) -> Result<String, String> {
 
 #[cfg(windows)]
 pub(crate) fn active_windows_power_plan_name() -> String {
-    let Some(bin) = resolve_trusted_bin("powercfg") else {
+    use std::ptr::{null, null_mut};
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Power::{PowerGetActiveScheme, PowerReadFriendlyName};
+
+    let mut scheme_ptr: *mut GUID = null_mut();
+    if unsafe { PowerGetActiveScheme(null_mut(), &mut scheme_ptr) } != ERROR_SUCCESS
+        || scheme_ptr.is_null()
+    {
         return "Balanced".into();
-    };
-    let Ok(out) = run_cmd_timeout(&bin, &["/getactivescheme"], Duration::from_secs(3)) else {
-        return "Balanced".into();
-    };
-    let txt = String::from_utf8_lossy(&out.stdout);
-    // Output looks like: "Power Scheme GUID: 381b4222-...  (Balanced)"
-    if let (Some(a), Some(b)) = (txt.rfind('('), txt.rfind(')')) {
-        if b > a + 1 {
-            return txt[a + 1..b].trim().to_string();
-        }
     }
-    "Balanced".into()
+
+    let mut bytes = 0u32;
+    let _ = unsafe {
+        PowerReadFriendlyName(null_mut(), scheme_ptr, null(), null(), null_mut(), &mut bytes)
+    };
+    let name = if (2..=1024).contains(&bytes) {
+        let mut buf = vec![0u8; bytes as usize];
+        if unsafe {
+            PowerReadFriendlyName(
+                null_mut(),
+                scheme_ptr,
+                null(),
+                null(),
+                buf.as_mut_ptr(),
+                &mut bytes,
+            )
+        } == ERROR_SUCCESS
+        {
+            let mut wide = Vec::with_capacity((bytes as usize) / 2);
+            for chunk in buf[..(bytes as usize) & !1].chunks_exact(2) {
+                wide.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            let s = crate::telemetry::windows::wide_to_string(&wide);
+            if s.is_empty() { "Balanced".into() } else { s }
+        } else {
+            "Balanced".into()
+        }
+    } else {
+        "Balanced".into()
+    };
+
+    unsafe {
+        LocalFree(scheme_ptr as *mut _);
+    }
+    name
 }
 
 #[cfg(windows)]
 pub fn probe_integrations() -> SystemIntegrations {
-    use std::path::Path;
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     use crate::telemetry::windows::reg_read_u64;
 
@@ -289,55 +320,226 @@ pub fn probe_integrations() -> SystemIntegrations {
         "AutoGameModeEnabled",
     ) != Some(0);
 
-    let afterburner =
-        Path::new(r"C:\Program Files (x86)\MSI Afterburner\MSIAfterburner.exe").is_file();
+    let gpu_tool = find_windows_gpu_tool();
 
     SystemIntegrations {
         tuned_active,
         tuned_profile,
         scx_current: if hags { "NT + HAGS".into() } else { "NT Kernel".into() },
         scx_schedulers: Vec::new(),
-        lact_installed: afterburner || resolve_trusted_bin("taskmgr").is_some(),
-        lactd_active: afterburner,
+        lact_installed: gpu_tool.is_some() || resolve_trusted_bin("taskmgr").is_some(),
+        lactd_active: gpu_tool.is_some(),
         ananicy_active: game_mode,
         display: query_win32_display(),
     }
 }
 
 #[cfg(windows)]
-pub fn apply_tuned_profile(profile: TunedProfile) -> Result<String, String> {
-    let bin = resolve_trusted_bin("powercfg").ok_or_else(|| "powercfg.exe not found".to_string())?;
-    let guid = profile.windows_guid();
-    let out = run_cmd_timeout(&bin, &["/setactive", guid], Duration::from_secs(6))?;
-    if out.status.success() {
-        return Ok(format!("Power Plan -> {}", profile.tuned_name()));
-    }
-    // Ultimate Performance may not be duplicated yet on some Windows 10/11 editions
-    if profile == TunedProfile::Gaming {
-        let _ = run_cmd_timeout(&bin, &["/duplicatescheme", guid], Duration::from_secs(6));
-        let out2 = run_cmd_timeout(&bin, &["/setactive", guid], Duration::from_secs(6))?;
-        if out2.status.success() {
-            return Ok("Power Plan -> Ultimate Performance".into());
+fn find_windows_gpu_tool() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let candidates = [
+        r"C:\Program Files (x86)\MSI Afterburner\MSIAfterburner.exe",
+        r"C:\Program Files\AMD\CNext\CNext\RadeonSoftware.exe",
+        r"C:\Program Files\NVIDIA Corporation\NVIDIA App\CEF\NVIDIA App.exe",
+        r"C:\Program Files\NVIDIA Corporation\NVIDIA GeForce Experience\NVIDIA GeForce Experience.exe",
+    ];
+    for c in candidates {
+        let p = PathBuf::from(c);
+        if p.is_file() {
+            return Some(p);
         }
     }
+    None
+}
+
+#[cfg(windows)]
+fn extract_guid(s: &str) -> Option<String> {
+    // Standard GUID format: 8-4-4-4-12 hex digits (36 chars)
+    let bytes = s.as_bytes();
+    if bytes.len() < 36 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 36 {
+        let sub = &bytes[i..i + 36];
+        if sub[8] == b'-'
+            && sub[13] == b'-'
+            && sub[18] == b'-'
+            && sub[23] == b'-'
+            && sub
+                .iter()
+                .enumerate()
+                .all(|(j, &b)| matches!(j, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+        {
+            return Some(String::from_utf8_lossy(sub).to_lowercase());
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn find_existing_power_scheme(bin: &std::path::Path, profile: TunedProfile) -> Option<String> {
+    let out = run_cmd_timeout(bin, &["/list"], Duration::from_secs(5)).ok()?;
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let target_guid = profile.windows_guid();
+    let keywords: &[&str] = match profile {
+        TunedProfile::PowerSaver => &["power saver", "экономия"],
+        TunedProfile::Balanced => &["balanced", "сбалансирован"],
+        TunedProfile::Performance => &["high performance", "высокая производит"],
+        TunedProfile::Gaming => &["ultimate performance", "максимальная производит"],
+    };
+    let mut name_match = None;
+    for line in txt.lines() {
+        let Some(guid) = extract_guid(line) else {
+            continue;
+        };
+        if guid == target_guid {
+            return Some(guid);
+        }
+        let low = line.to_lowercase();
+        if keywords.iter().any(|k| low.contains(k)) && name_match.is_none() {
+            name_match = Some(guid);
+        }
+    }
+    name_match
+}
+
+#[cfg(windows)]
+pub fn apply_tuned_profile(profile: TunedProfile) -> Result<String, String> {
+    let bin = resolve_trusted_bin("powercfg").ok_or_else(|| "powercfg.exe not found".to_string())?;
+    let guid = find_existing_power_scheme(&bin, profile)
+        .unwrap_or_else(|| profile.windows_guid().to_string());
+
+    let out = run_cmd_timeout(&bin, &["/setactive", &guid], Duration::from_secs(6))?;
+    if out.status.success() {
+        return Ok(format!("Power Plan -> {}", active_windows_power_plan_name()));
+    }
+
+    // Duplicate hidden scheme (Ultimate / High Performance) and activate the newly returned GUID
+    if matches!(profile, TunedProfile::Gaming | TunedProfile::Performance) {
+        let dup = run_cmd_timeout(
+            &bin,
+            &["/duplicatescheme", profile.windows_guid()],
+            Duration::from_secs(6),
+        )?;
+        let dup_txt = String::from_utf8_lossy(&dup.stdout);
+        let new_guid = extract_guid(&dup_txt)
+            .or_else(|| find_existing_power_scheme(&bin, profile))
+            .unwrap_or_else(|| profile.windows_guid().to_string());
+        let out2 = run_cmd_timeout(&bin, &["/setactive", &new_guid], Duration::from_secs(6))?;
+        if out2.status.success() {
+            return Ok(format!("Power Plan -> {}", active_windows_power_plan_name()));
+        }
+    }
+
     let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     Err(if err.is_empty() { stdout } else { err })
 }
 
 #[cfg(windows)]
-pub fn switch_scx(_sched: &str) -> Result<String, String> {
-    Err("sched_ext is Linux-only".into())
+pub fn switch_scx(action: &str) -> Result<String, String> {
+    match action {
+        "win_game_mode" => toggle_windows_game_mode(),
+        "win_trim_ram" => {
+            let (cnt, freed) = crate::processes::trim_user_working_sets();
+            Ok(format!(
+                "Trimmed {} processes (freed {})",
+                cnt,
+                crate::sysfs::fmt_bytes(freed)
+            ))
+        }
+        "win_settings_gpu" => open_windows_settings_uri("ms-settings:display-advancedgraphics"),
+        "win_settings_game" => open_windows_settings_uri("ms-settings:gaming-gamemode"),
+        _ => Err("Unsupported Windows tuning action".into()),
+    }
+}
+
+#[cfg(windows)]
+fn toggle_windows_game_mode() -> Result<String, String> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_DWORD,
+    };
+    use crate::telemetry::windows::{reg_read_u64, to_wide};
+
+    let subkey = r"Software\Microsoft\GameBar";
+    let cur = reg_read_u64(HKEY_CURRENT_USER, subkey, "AutoGameModeEnabled").unwrap_or(1);
+    let next: u32 = if cur == 0 { 1 } else { 0 };
+
+    let sub_w = to_wide(subkey);
+    let val_w = to_wide("AutoGameModeEnabled");
+    let mut hkey: HKEY = null_mut();
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            sub_w.as_ptr(),
+            0,
+            null(),
+            0,
+            KEY_SET_VALUE,
+            null(),
+            &mut hkey,
+            null_mut(),
+        )
+    };
+    if rc != ERROR_SUCCESS || hkey.is_null() {
+        return Err("Failed to open HKCU GameBar key".into());
+    }
+    let bytes = next.to_le_bytes();
+    let rc2 = unsafe {
+        RegSetValueExW(
+            hkey,
+            val_w.as_ptr(),
+            0,
+            REG_DWORD,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+        )
+    };
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    if rc2 == ERROR_SUCCESS {
+        Ok(format!(
+            "Windows Game Mode -> {}",
+            if next == 1 { "ON" } else { "OFF" }
+        ))
+    } else {
+        Err("Failed to update Windows Game Mode".into())
+    }
+}
+
+#[cfg(windows)]
+fn open_windows_settings_uri(uri: &str) -> Result<String, String> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use crate::telemetry::windows::to_wide;
+
+    let verb = to_wide("open");
+    let target = to_wide(uri);
+    let rc = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (rc as isize) > 32 {
+        Ok(format!("Opened {}", uri))
+    } else {
+        Err(format!("Could not open {}", uri))
+    }
 }
 
 #[cfg(windows)]
 pub fn launch_lact() {
-    let afterburner = std::path::Path::new(r"C:\Program Files (x86)\MSI Afterburner\MSIAfterburner.exe");
-    let target = if afterburner.is_file() {
-        Some(afterburner.to_path_buf())
-    } else {
-        resolve_trusted_bin("taskmgr")
-    };
+    let target = find_windows_gpu_tool().or_else(|| resolve_trusted_bin("taskmgr"));
     if let Some(bin) = target {
         if let Ok(mut child) = Command::new(bin).spawn() {
             std::thread::spawn(move || {
@@ -352,7 +554,8 @@ fn query_win32_display() -> Option<DisplayInfo> {
     use std::mem::{size_of, zeroed};
     use std::ptr::null;
     use windows_sys::Win32::Graphics::Gdi::{
-        EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS,
+        EnumDisplayDevicesW, EnumDisplaySettingsW, DEVMODEW, DISPLAY_DEVICEW,
+        DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_PRIMARY_DEVICE, ENUM_CURRENT_SETTINGS,
     };
 
     let mut cur: DEVMODEW = unsafe { zeroed() };
@@ -365,6 +568,36 @@ fn query_win32_display() -> Option<DisplayInfo> {
     let chz = cur.dmDisplayFrequency;
     if cw == 0 || ch == 0 || chz == 0 {
         return None;
+    }
+
+    // Discover human-readable primary monitor / display name
+    let mut disp_name = "Primary Display".to_string();
+    let mut dev_idx = 0u32;
+    while dev_idx < 16 {
+        let mut dd: DISPLAY_DEVICEW = unsafe { zeroed() };
+        dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+        if unsafe { EnumDisplayDevicesW(null(), dev_idx, &mut dd, 0) } == 0 {
+            break;
+        }
+        dev_idx += 1;
+        if (dd.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0
+            && (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0
+        {
+            let mut mon: DISPLAY_DEVICEW = unsafe { zeroed() };
+            mon.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+            if unsafe { EnumDisplayDevicesW(dd.DeviceName.as_ptr(), 0, &mut mon, 0) } != 0 {
+                let s = crate::telemetry::windows::wide_to_string(&mon.DeviceString);
+                if !s.is_empty() && !s.eq_ignore_ascii_case("Generic PnP Monitor") {
+                    disp_name = s;
+                } else {
+                    let ad = crate::telemetry::windows::wide_to_string(&dd.DeviceString);
+                    if !ad.is_empty() {
+                        disp_name = ad;
+                    }
+                }
+            }
+            break;
+        }
     }
 
     let mut by_hz: BTreeMap<u32, (String, f32)> = BTreeMap::new();
@@ -383,7 +616,7 @@ fn query_win32_display() -> Option<DisplayInfo> {
     }
 
     Some(DisplayInfo {
-        name: "Primary Display".into(),
+        name: disp_name,
         width: cw,
         height: ch,
         current_mode_id: chz.to_string(),
@@ -397,7 +630,7 @@ pub fn set_display_mode(_output: &str, mode_id: &str) -> Result<String, String> 
     use std::mem::{size_of, zeroed};
     use std::ptr::null;
     use windows_sys::Win32::Graphics::Gdi::{
-        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_UPDATEREGISTRY, DEVMODEW,
+        ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_TEST, CDS_UPDATEREGISTRY, DEVMODEW,
         DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS,
     };
 
@@ -414,7 +647,23 @@ pub fn set_display_mode(_output: &str, mode_id: &str) -> Result<String, String> 
     }
     dm.dmDisplayFrequency = target_hz;
     dm.dmFields = DM_DISPLAYFREQUENCY;
-    let rc = unsafe { ChangeDisplaySettingsExW(null(), &dm, std::ptr::null_mut(), CDS_UPDATEREGISTRY, null()) };
+
+    // Validate mode safely before applying
+    let test_rc =
+        unsafe { ChangeDisplaySettingsExW(null(), &dm, std::ptr::null_mut(), CDS_TEST, null()) };
+    if test_rc != DISP_CHANGE_SUCCESSFUL {
+        return Err(format!("Display rejected {} Hz (test code {})", target_hz, test_rc));
+    }
+
+    let rc = unsafe {
+        ChangeDisplaySettingsExW(
+            null(),
+            &dm,
+            std::ptr::null_mut(),
+            CDS_UPDATEREGISTRY,
+            null(),
+        )
+    };
     if rc == DISP_CHANGE_SUCCESSFUL {
         Ok(format!("Display switched to {} Hz", target_hz))
     } else {

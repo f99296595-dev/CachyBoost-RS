@@ -150,7 +150,7 @@ fn load_platform_fonts() -> (Vec<u8>, Vec<u8>) {
             eprintln!("cachyboost-rs: no TrueType font found in {}", fonts_dir.display());
             std::process::exit(1);
         });
-    let bold = ["segoeuib.ttf", "arialbd.ttf", "tahomabd.ttf", "calibrib.ttf"]
+    let bold = ["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf", "tahomabd.ttf", "calibrib.ttf"]
         .iter()
         .find_map(|f| fs::read(fonts_dir.join(f)).ok())
         .unwrap_or_else(|| reg.clone());

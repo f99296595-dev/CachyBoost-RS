@@ -74,12 +74,35 @@ pub fn build_palette_items(
     if integ.lact_installed {
         items.push(PaletteItem {
             label: if cfg!(windows) {
-                "Open GPU Tool (Afterburner / TaskMgr)".into()
+                "Open GPU Tool (Afterburner / Adrenalin / NVIDIA / TaskMgr)".into()
             } else {
                 "Open LACT GPU Control".into()
             },
-            keywords: "lact afterburner gpu fan overclock taskmgr".into(),
+            keywords: "lact afterburner adrenalin nvidia gpu fan overclock taskmgr".into(),
             action: Action::LaunchLact,
+        });
+    }
+    if cfg!(windows) {
+        items.push(PaletteItem {
+            label: lang
+                .tr("Toggle Windows Game Mode", "Переключить игровой режим Windows")
+                .into(),
+            keywords: "windows game mode gaming режим игры".into(),
+            action: Action::SwitchScx("win_game_mode".into()),
+        });
+        items.push(PaletteItem {
+            label: lang
+                .tr("Trim RAM Working Sets (Free Memory)", "Очистить ОЗУ (Trim Working Sets)")
+                .into(),
+            keywords: "ram memory trim clean optimize flush память озу очистить".into(),
+            action: Action::SwitchScx("win_trim_ram".into()),
+        });
+        items.push(PaletteItem {
+            label: lang
+                .tr("Open Windows Graphics / HAGS Settings", "Открыть настройки графики / HAGS")
+                .into(),
+            keywords: "hags graphics settings gpu windows настройки графики".into(),
+            action: Action::SwitchScx("win_settings_gpu".into()),
         });
     }
 
