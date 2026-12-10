@@ -1,10 +1,10 @@
 //! Native Rust Wayland/X11 GUI (winit 0.30 + softbuffer + tiny-skia + fontdue).
 //! Zero Qt/GTK/OpenGL/Python; true native HiDPI Retina rendering & offscreen PNG screenshots.
 
-mod actions;
+pub(crate) mod actions;
 mod backdrop;
-mod canvas;
-mod chrome;
+pub(crate) mod canvas;
+pub(crate) mod chrome;
 mod dispatch;
 mod fonts;
 mod icons;
@@ -33,6 +33,7 @@ use winit::window::{Window, WindowId, WindowLevel};
 
 use crate::config::{AppConfig, SurfaceStyle};
 use crate::desktop::build_window_icon;
+use crate::fun_modes::{apply_dopamine_postprocess, render_dopamine_overlay};
 use crate::gaming::{probe_gaming_ecosystem, GamingEcosystem};
 use crate::integrations::{probe_integrations, SystemIntegrations};
 use crate::processes::{ProcEntry, ProcessScanner};
@@ -133,6 +134,23 @@ pub fn render_screenshot(
             gaming: &gaming,
         };
         render_app(&mut canvas, &mut state, &ctx);
+    }
+
+    if cfg.dopamine_pit {
+        apply_dopamine_postprocess(pixmap.data_mut(), w, h, state.fun.dopamine_level);
+        let mut over = UiCanvas {
+            pixmap: pixmap.as_mut(),
+            scale: sf,
+            fonts: &mut fonts,
+            palette,
+            surface_style: cfg.surface_style,
+            corner_style: cfg.corner_style,
+            mouse_x: -100.0,
+            mouse_y: -100.0,
+            hitboxes: &mut hitboxes,
+            chart_rects: &mut chart_rects,
+        };
+        render_dopamine_overlay(&mut over, &state, cfg.lang);
     }
 
     swap_rb_in_place(pixmap.data_mut());
@@ -444,6 +462,25 @@ impl GuiApp {
             render_app(&mut canvas, &mut self.state, &ctx);
         }
 
+        if self.cfg.dopamine_pit {
+            apply_dopamine_postprocess(buf_bytes, pw, ph, self.state.fun.dopamine_level);
+            if let Some(pm_over) = PixmapMut::from_bytes(buf_bytes, pw, ph) {
+                let mut over = UiCanvas {
+                    pixmap: pm_over,
+                    scale: sf,
+                    fonts: &mut self.fonts,
+                    palette,
+                    surface_style: self.cfg.surface_style,
+                    corner_style: self.cfg.corner_style,
+                    mouse_x: self.mouse_x,
+                    mouse_y: self.mouse_y,
+                    hitboxes: &mut self.hitboxes,
+                    chart_rects: &mut self.chart_rects,
+                };
+                render_dopamine_overlay(&mut over, &self.state, self.cfg.lang);
+            }
+        }
+
         let _ = buffer.present();
     }
 
@@ -677,6 +714,23 @@ impl ApplicationHandler for GuiApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let mut need_redraw = self.poll_workers();
+        if let Some((msg, chrome_changed)) = self.state.fun.tick_dementia(
+            &mut self.cfg,
+            &mut self.state.page,
+            &mut self.state.search_query,
+        ) {
+            self.set_toast(msg);
+            #[cfg(windows)]
+            if chrome_changed {
+                self.sync_win32_window_theme();
+            }
+            #[cfg(unix)]
+            let _ = chrome_changed;
+            need_redraw = true;
+        }
+        if self.state.fun.tick_dopamine(self.cfg.dopamine_pit) {
+            need_redraw = true;
+        }
         let poll = Duration::from_millis(self.cfg.poll_ms.clamp(250, 5000));
         if self.last_tick.elapsed() >= poll {
             self.last_tick = Instant::now();
@@ -704,7 +758,9 @@ impl ApplicationHandler for GuiApp {
             self.request_redraw();
         }
         let next = self.last_tick + poll;
-        let wake = if self.state.bench_running.is_some() || self.state.sys_busy {
+        let wake = if self.state.fun.is_dopamine_animating(self.cfg.dopamine_pit) && !self.occluded {
+            Instant::now() + Duration::from_millis(33)
+        } else if self.state.bench_running.is_some() || self.state.sys_busy {
             Instant::now() + Duration::from_millis(120)
         } else {
             next

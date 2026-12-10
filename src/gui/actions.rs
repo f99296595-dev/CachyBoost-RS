@@ -67,6 +67,10 @@ pub enum Action {
     ToggleAlerts,
     CycleTheme,
     CycleSurface,
+    // Chaos / Fun Modes
+    ToggleDementiaMode,
+    ToggleDopaminePit,
+    ClaimDopamineHit,
     // Command Palette (Ctrl+K)
     OpenPalette,
     ClosePalette,

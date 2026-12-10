@@ -258,6 +258,51 @@ impl GuiApp {
                 self.cfg.save();
                 self.set_toast(format!("Surface: {}", next.label()));
             }
+            Action::ToggleDementiaMode => {
+                self.cfg.dementia_mode = !self.cfg.dementia_mode;
+                self.state.fun.on_dementia_toggled(self.cfg.dementia_mode);
+                self.cfg.save();
+                let msg = if self.cfg.dementia_mode {
+                    self.cfg.tr(
+                        "Dementia Mode ON: wait... what settings did you pick?",
+                        "Деменция ВКЛ: подожди... а какие настройки мы ставили?",
+                    )
+                } else {
+                    self.cfg.tr(
+                        "Dementia Mode OFF: memory restored!",
+                        "Деменция ВЫКЛ: память вернулась, настройки в безопасности!",
+                    )
+                };
+                self.set_toast(msg.into());
+            }
+            Action::ToggleDopaminePit => {
+                self.cfg.dopamine_pit = !self.cfg.dopamine_pit;
+                self.state.fun.on_dopamine_toggled(self.cfg.dopamine_pit);
+                self.cfg.save();
+                let msg = if self.cfg.dopamine_pit {
+                    self.cfg.tr(
+                        "Dopamine Pit ON: colors fading into the void...",
+                        "Дофаминовая яма ВКЛ: краски утекают в серую пустоту...",
+                    )
+                } else {
+                    self.cfg.tr(
+                        "Dopamine Pit OFF: welcome back to color!",
+                        "Дофаминовая яма ВЫКЛ: добро пожаловать обратно в цветной мир!",
+                    )
+                };
+                self.set_toast(msg.into());
+            }
+            Action::ClaimDopamineHit => {
+                if !self.cfg.dopamine_pit {
+                    self.cfg.dopamine_pit = true;
+                    self.state.fun.on_dopamine_toggled(true);
+                    self.cfg.save();
+                }
+                let ox = if self.mouse_x > 0.0 { self.mouse_x } else { 640.0 };
+                let oy = if self.mouse_y > 0.0 { self.mouse_y } else { 700.0 };
+                let msg = self.state.fun.claim_dopamine_hit(ox, oy, self.cfg.lang);
+                self.set_toast(msg);
+            }
             Action::ToggleDesktopEntry => {
                 let res = if self.state.desktop_installed {
                     uninstall_desktop_entry()

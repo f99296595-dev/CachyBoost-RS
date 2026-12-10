@@ -12,6 +12,7 @@ mod benchmarks;
 mod config;
 mod desktop;
 mod diagnostics;
+mod fun_modes;
 mod gaming;
 mod gui;
 mod integrations;

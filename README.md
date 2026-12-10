@@ -41,7 +41,7 @@
    - **Windows**: zero-subprocess UTF-8 Registry Startup inspector (`HKCU`/`HKLM`/`WOW64` + folders), cleaned `winget upgrade`, Temp / Update / CrashDumps / DirectX+NVIDIA+AMD+Intel+Steam shader caches, recursive `%TEMP%` cleanup, and instant Win32 OS / BIOS / Motherboard / Secure Boot / HVCI / HAGS info.
 10. **Benchmarks**: native Rust CPU 1T, CPU MT, Memory Stream, and private-cache Storage I/O benchmarks + 1-click **Run All Suite** & clipboard copy.
 11. **Diagnostics**: real-time health audit, live `hwmon` / Windows system sensors panel, Spec Card copy, and `.txt` report export.
-12. **Settings (`Appearance & Design`)**: 8 visual theme swatches, `Classic` / `Liquid Glass` / `Flat Minimal`, `Rounded` / `Sharp`, `Standard` / `Compact` density, `RU`/`EN`, `°C`/`°F`, poll rate, alerts, and 1-click **KDE App Menu / Windows Start Menu** shortcut installer.
+12. **Settings (`Appearance & Design`)**: 8 visual theme swatches, `Classic` / `Liquid Glass` / `Flat Minimal`, `Rounded` / `Sharp`, `Standard` / `Compact` density, `RU`/`EN`, `°C`/`°F`, poll rate, alerts, 1-click **KDE App Menu / Windows Start Menu** shortcut installer, and optional toggleable **Chaos & Fun Modes** (*Dementia Mode* & *Dopamine Pit*).
 - **Global `Ctrl+K` Command Palette**, **Live CSV Telemetry Recorder (`REC` / `Ctrl+R`)**, and **Floating Mini-HUD (`--hud` / `Ctrl+H`)**.
 
 ---

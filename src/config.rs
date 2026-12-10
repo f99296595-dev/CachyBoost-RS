@@ -217,6 +217,8 @@ pub struct AppConfig {
     pub compact_density: bool,
     pub chart_window: ChartWindow,
     pub alerts_enabled: bool,
+    pub dementia_mode: bool,
+    pub dopamine_pit: bool,
     pub win_w: u32,
     pub win_h: u32,
 }
@@ -235,6 +237,8 @@ impl Default for AppConfig {
             compact_density: false,
             chart_window: ChartWindow::Short,
             alerts_enabled: true,
+            dementia_mode: false,
+            dopamine_pit: false,
             win_w: 1280,
             win_h: 800,
         }
@@ -308,6 +312,12 @@ impl AppConfig {
         if let Some(v) = extract_bool(txt, "alerts_enabled") {
             cfg.alerts_enabled = v;
         }
+        if let Some(v) = extract_bool(txt, "dementia_mode") {
+            cfg.dementia_mode = v;
+        }
+        if let Some(v) = extract_bool(txt, "dopamine_pit") {
+            cfg.dopamine_pit = v;
+        }
         if let Some(v) = extract_u64(txt, "win_w") {
             cfg.win_w = (v as u32).clamp(1020, 2400);
         }
@@ -337,6 +347,8 @@ impl AppConfig {
                \"compact_density\": {compact},\n  \
                \"chart_window\": {win},\n  \
                \"alerts_enabled\": {alerts},\n  \
+               \"dementia_mode\": {dementia},\n  \
+               \"dopamine_pit\": {dopamine},\n  \
                \"win_w\": {w},\n  \
                \"win_h\": {h}\n\
              }}\n",
@@ -350,6 +362,8 @@ impl AppConfig {
             compact = self.compact_density,
             win = self.chart_window.samples(),
             alerts = self.alerts_enabled,
+            dementia = self.dementia_mode,
+            dopamine = self.dopamine_pit,
             w = self.win_w.clamp(1020, 2400),
             h = self.win_h.clamp(660, 1600),
         )

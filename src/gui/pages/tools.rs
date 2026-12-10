@@ -178,20 +178,20 @@ pub fn render_diagnostics(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState
 pub fn render_settings(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, ctx: &RenderCtx<'_>) {
     let p = c.palette;
     let cfg = ctx.cfg;
-    let gap = 12.0;
+    let gap = 10.0;
 
     // Appearance & Design card
-    let acard = UiRect::new(area.x, area.y, area.w, 378.0);
+    let acard = UiRect::new(area.x, area.y, area.w, 348.0);
     c.draw_card(acard, false);
-    c.draw_text("Appearance & Design", acard.x + 18.0, acard.y + 14.0, 16.0, true, p.text_primary);
+    c.draw_text("Appearance & Design", acard.x + 18.0, acard.y + 12.0, 15.5, true, p.text_primary);
     c.draw_text(
         ctx.tr(
             "Customize color theme, surface finish (Liquid Glass), corner geometry & layout density",
             "Выберите цветовую палитру, стиль поверхностей (Liquid Glass), геометрию углов и плотность",
         ),
         acard.x + 18.0,
-        acard.y + 38.0,
-        12.0,
+        acard.y + 34.0,
+        11.5,
         false,
         p.text_muted,
     );
@@ -199,23 +199,23 @@ pub fn render_settings(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, c
     let cols = 4usize;
     let sw_gap = 10.0;
     let sw_w = (acard.w - 36.0 - sw_gap * 3.0) / cols as f32;
-    let sw_h = 88.0;
+    let sw_h = 80.0;
     for (i, theme) in THEMES.iter().enumerate() {
         let x = acard.x + 18.0 + (sw_w + sw_gap) * (i % cols) as f32;
-        let y = acard.y + 66.0 + (sw_h + sw_gap) * (i / cols) as f32;
+        let y = acard.y + 58.0 + (sw_h + sw_gap) * (i / cols) as f32;
         let r = UiRect::new(x, y, sw_w, sw_h);
         let active = cfg.theme == theme.id;
         let hov = c.hovered(r);
 
         c.fill_rounded_rect(r, 10.0, theme.bg_main);
-        c.fill_rounded_rect(UiRect::new(r.x + 6.0, r.y + 6.0, 26.0, 42.0), 5.0, theme.bg_sidebar);
-        c.fill_rounded_rect(UiRect::new(r.x + 38.0, r.y + 6.0, r.w - 44.0, 42.0), 5.0, theme.bg_card);
-        c.draw_circle(r.x + 52.0, r.y + 27.0, 7.0, theme.accent_primary);
-        c.draw_circle(r.x + 72.0, r.y + 27.0, 7.0, theme.accent_secondary);
+        c.fill_rounded_rect(UiRect::new(r.x + 6.0, r.y + 6.0, 26.0, 38.0), 5.0, theme.bg_sidebar);
+        c.fill_rounded_rect(UiRect::new(r.x + 38.0, r.y + 6.0, r.w - 44.0, 38.0), 5.0, theme.bg_card);
+        c.draw_circle(r.x + 52.0, r.y + 25.0, 6.5, theme.accent_primary);
+        c.draw_circle(r.x + 72.0, r.y + 25.0, 6.5, theme.accent_secondary);
 
-        c.draw_text_clipped(theme.label, (r.x + 10.0, r.y + 60.0), 12.0, true, theme.text_primary, r.w - 30.0);
+        c.draw_text_clipped(theme.label, (r.x + 10.0, r.y + 53.0), 12.0, true, theme.text_primary, r.w - 30.0);
         if active {
-            c.draw_check(r.x + r.w - 24.0, r.y + 61.0, theme.accent_primary);
+            c.draw_check(r.x + r.w - 24.0, r.y + 54.0, theme.accent_primary);
         }
         let border = if active {
             p.accent_primary
@@ -228,12 +228,12 @@ pub fn render_settings(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, c
         c.register_hit(r, Action::SelectTheme(theme.id));
     }
 
-    let sy = acard.y + 266.0;
+    let sy = acard.y + 246.0;
     c.draw_text("Surface Style", acard.x + 18.0, sy, 12.5, true, p.text_secondary);
     let mut sx = acard.x + 148.0;
     for surface in SurfaceStyle::ALL {
         c.draw_button(
-            UiRect::new(sx, sy - 6.0, 132.0, 32.0),
+            UiRect::new(sx, sy - 6.0, 132.0, 30.0),
             surface.label(),
             ButtonStyle::toggle(cfg.surface_style == surface),
             Some(Action::SelectSurface(surface)),
@@ -241,29 +241,29 @@ pub fn render_settings(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, c
         sx += 142.0;
     }
 
-    let cy = acard.y + 318.0;
+    let cy = acard.y + 294.0;
     c.draw_text("Corner & Density", acard.x + 18.0, cy, 12.5, true, p.text_secondary);
     c.draw_button(
-        UiRect::new(acard.x + 148.0, cy - 6.0, 132.0, 32.0),
+        UiRect::new(acard.x + 148.0, cy - 6.0, 132.0, 30.0),
         "Rounded",
         ButtonStyle::toggle(cfg.corner_style == CornerStyle::Rounded),
         Some(Action::SelectCorner(CornerStyle::Rounded)),
     );
     c.draw_button(
-        UiRect::new(acard.x + 290.0, cy - 6.0, 132.0, 32.0),
+        UiRect::new(acard.x + 290.0, cy - 6.0, 132.0, 30.0),
         "Sharp",
         ButtonStyle::toggle(cfg.corner_style == CornerStyle::Sharp),
         Some(Action::SelectCorner(CornerStyle::Sharp)),
     );
     c.draw_button(
-        UiRect::new(acard.x + 448.0, cy - 6.0, 150.0, 32.0),
+        UiRect::new(acard.x + 448.0, cy - 6.0, 150.0, 30.0),
         if cfg.compact_density { "Density: Compact" } else { "Density: Standard" },
         ButtonStyle::toggle(cfg.compact_density),
         Some(Action::ToggleDensity),
     );
 
     // General preferences & desktop integration card
-    let gcard = UiRect::new(area.x, acard.y + acard.h + gap, area.w, 214.0);
+    let gcard = UiRect::new(area.x, acard.y + acard.h + gap, area.w, 204.0);
     c.draw_card(gcard, false);
     c.draw_text(
         if cfg!(windows) {
@@ -272,58 +272,58 @@ pub fn render_settings(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, c
             ctx.tr("General Preferences, KDE Integration & Export", "Общие настройки, интеграция KDE и экспорт")
         },
         gcard.x + 18.0,
-        gcard.y + 14.0,
-        15.0,
+        gcard.y + 12.0,
+        14.5,
         true,
         p.text_primary,
     );
 
-    let ly = gcard.y + 52.0;
+    let ly = gcard.y + 48.0;
     c.draw_text(ctx.tr("Language", "Язык"), gcard.x + 18.0, ly, 12.5, true, p.text_secondary);
     c.draw_button(
-        UiRect::new(gcard.x + 148.0, ly - 6.0, 116.0, 30.0),
+        UiRect::new(gcard.x + 148.0, ly - 6.0, 116.0, 29.0),
         "Русский",
         ButtonStyle::toggle(cfg.lang == Lang::Ru),
         Some(Action::SelectLang(Lang::Ru)),
     );
     c.draw_button(
-        UiRect::new(gcard.x + 274.0, ly - 6.0, 116.0, 30.0),
+        UiRect::new(gcard.x + 274.0, ly - 6.0, 116.0, 29.0),
         "English",
         ButtonStyle::toggle(cfg.lang == Lang::En),
         Some(Action::SelectLang(Lang::En)),
     );
 
-    let ty = gcard.y + 92.0;
+    let ty = gcard.y + 86.0;
     c.draw_text(ctx.tr("Temperature", "Температура"), gcard.x + 18.0, ty, 12.5, true, p.text_secondary);
     c.draw_button(
-        UiRect::new(gcard.x + 148.0, ty - 6.0, 80.0, 30.0),
+        UiRect::new(gcard.x + 148.0, ty - 6.0, 80.0, 29.0),
         "°C",
         ButtonStyle::toggle(cfg.temp_unit == TempUnit::Celsius),
         Some(Action::SelectTempUnit(TempUnit::Celsius)),
     );
     c.draw_button(
-        UiRect::new(gcard.x + 238.0, ty - 6.0, 80.0, 30.0),
+        UiRect::new(gcard.x + 238.0, ty - 6.0, 80.0, 29.0),
         "°F",
         ButtonStyle::toggle(cfg.temp_unit == TempUnit::Fahrenheit),
         Some(Action::SelectTempUnit(TempUnit::Fahrenheit)),
     );
 
-    let py = gcard.y + 132.0;
+    let py = gcard.y + 124.0;
     c.draw_text(ctx.tr("Refresh Rate", "Интервал"), gcard.x + 18.0, py, 12.5, true, p.text_secondary);
     for (i, (ms, lbl)) in [(500u64, "500 ms"), (1000, "1000 ms"), (2000, "2000 ms")].iter().enumerate() {
         c.draw_button(
-            UiRect::new(gcard.x + 148.0 + i as f32 * 102.0, py - 6.0, 92.0, 30.0),
+            UiRect::new(gcard.x + 148.0 + i as f32 * 102.0, py - 6.0, 92.0, 29.0),
             lbl,
             ButtonStyle::toggle(cfg.poll_ms == *ms),
             Some(Action::SelectPollMs(*ms)),
         );
     }
 
-    let wy = gcard.y + 172.0;
+    let wy = gcard.y + 162.0;
     c.draw_text(ctx.tr("Chart Window", "Окно графиков"), gcard.x + 18.0, wy, 12.5, true, p.text_secondary);
     for (i, win) in ChartWindow::ALL.iter().enumerate() {
         c.draw_button(
-            UiRect::new(gcard.x + 148.0 + i as f32 * 88.0, wy - 6.0, 78.0, 30.0),
+            UiRect::new(gcard.x + 148.0 + i as f32 * 88.0, wy - 6.0, 78.0, 29.0),
             win.label(),
             ButtonStyle::toggle(cfg.chart_window == *win),
             Some(Action::SelectChartWindow(*win)),
@@ -341,7 +341,7 @@ pub fn render_settings(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, c
         ctx.tr("KDE Alerts: OFF", "Уведомления KDE: ВЫКЛ")
     };
     c.draw_button(
-        UiRect::new(gcard.x + 422.0, wy - 6.0, 198.0, 30.0),
+        UiRect::new(gcard.x + 422.0, wy - 6.0, 198.0, 29.0),
         alerts_lbl,
         ButtonStyle::toggle(cfg.alerts_enabled),
         Some(Action::ToggleAlerts),
@@ -361,27 +361,85 @@ pub fn render_settings(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, c
         ctx.tr("Add to KDE App Menu", "Добавить ярлык в меню KDE")
     };
     c.draw_button(
-        UiRect::new(rx, gcard.y + 46.0, 226.0, 32.0),
+        UiRect::new(rx, gcard.y + 42.0, 226.0, 30.0),
         desk_lbl,
         ButtonStyle::toggle(state.desktop_installed),
         Some(Action::ToggleDesktopEntry),
     );
     c.draw_button(
-        UiRect::new(rx, gcard.y + 88.0, 226.0, 32.0),
+        UiRect::new(rx, gcard.y + 82.0, 226.0, 30.0),
         ctx.tr("Floating Mini-HUD (Ctrl+H)", "Плавающий Mini-HUD (Ctrl+H)"),
         ButtonStyle::Normal,
         Some(Action::ToggleMiniHud),
     );
     c.draw_button(
-        UiRect::new(rx, gcard.y + 130.0, 226.0, 32.0),
+        UiRect::new(rx, gcard.y + 122.0, 226.0, 30.0),
         ctx.tr("Copy Hardware Spec", "Копировать Spec Card"),
         ButtonStyle::Primary,
         Some(Action::ExportSpecCard),
     );
     c.draw_button(
-        UiRect::new(rx, gcard.y + 172.0, 226.0, 32.0),
+        UiRect::new(rx, gcard.y + 162.0, 226.0, 30.0),
         "Ctrl+K Palette",
         ButtonStyle::Normal,
         Some(Action::OpenPalette),
+    );
+
+    // Chaos & Fun Modes card (toggleable ON/OFF)
+    let fy = gcard.y + gcard.h + gap;
+    let fcard = UiRect::new(area.x, fy, area.w, (area.y + area.h - fy).clamp(92.0, 108.0));
+    c.draw_card(fcard, false);
+    c.draw_text(
+        ctx.tr("Chaos & Fun Modes (Toggleable)", "Режимы хаоса и фана (вкл / выкл)"),
+        fcard.x + 18.0,
+        fcard.y + 12.0,
+        14.0,
+        true,
+        p.text_primary,
+    );
+    c.draw_text_clipped(
+        ctx.tr(
+            "100% safe UI-only modes: Dementia resets/shuffles settings & tabs; Dopamine Pit drains colors into gray void.",
+            "Безопасные UI-режимы: «Деменция» сбрасывает и путает настройки; «Дофаминовая яма» выцветает в серую пустоту.",
+        ),
+        (fcard.x + 18.0, fcard.y + 34.0),
+        11.5,
+        false,
+        p.text_muted,
+        fcard.w - 36.0,
+    );
+
+    let dem_lbl = if cfg.dementia_mode {
+        ctx.tr("Dementia Mode: ON", "Деменция: ВКЛ")
+    } else {
+        ctx.tr("Dementia Mode: OFF", "Деменция: ВЫКЛ")
+    };
+    let dop_lbl = if cfg.dopamine_pit {
+        format!(
+            "{} ({:.0}%)",
+            ctx.tr("Dopamine Pit: ON", "Дофаминовая яма: ВКЛ"),
+            state.fun.dopamine_level
+        )
+    } else {
+        ctx.tr("Dopamine Pit: OFF", "Дофаминовая яма: ВЫКЛ").to_string()
+    };
+    let btn_y = fcard.y + 56.0;
+    c.draw_button(
+        UiRect::new(fcard.x + 18.0, btn_y, 232.0, 32.0),
+        dem_lbl,
+        ButtonStyle::toggle(cfg.dementia_mode),
+        Some(Action::ToggleDementiaMode),
+    );
+    c.draw_button(
+        UiRect::new(fcard.x + 262.0, btn_y, 268.0, 32.0),
+        &dop_lbl,
+        ButtonStyle::toggle(cfg.dopamine_pit),
+        Some(Action::ToggleDopaminePit),
+    );
+    c.draw_button(
+        UiRect::new(fcard.x + 542.0, btn_y, 210.0, 32.0),
+        ctx.tr("+ Claim Dopamine Hit", "+ Доза дофамина"),
+        ButtonStyle::primary_if(cfg.dopamine_pit),
+        Some(Action::ClaimDopamineHit),
     );
 }

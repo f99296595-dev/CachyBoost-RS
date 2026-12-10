@@ -41,7 +41,12 @@ pub fn render_sidebar(c: &mut UiCanvas<'_>, state: &AppUiState, ctx: &RenderCtx<
     c.fill_rounded_rect(UiRect::new(16.0, 13.0, 32.0, 32.0), 8.0, p.accent_primary);
     c.draw_text("CB", 22.0, 21.0, 14.0, true, p.primary_fg);
     c.draw_text("CachyBoost", 56.0, 13.0, 15.0, true, sb_fg);
-    c.draw_text("RUST HiDPI", 56.0, 31.0, 10.0, true, p.accent_secondary);
+    let tagline = if ctx.cfg.dementia_mode {
+        ctx.tr("WHERE AM I?", "ГДЕ Я?")
+    } else {
+        "RUST HiDPI"
+    };
+    c.draw_text(tagline, 56.0, 31.0, 10.0, true, p.accent_secondary);
 
     let lang = ctx.lang();
     let mut y = 60.0;
@@ -126,7 +131,12 @@ pub fn render_header(c: &mut UiCanvas<'_>, state: &AppUiState, ctx: &RenderCtx<'
     c.fill_rect(hr, bg);
     c.draw_line(SIDEBAR_W, HEADER_H - 0.5, c.width(), HEADER_H - 0.5, p.border, 1.0);
 
-    let (title, subtitle) = state.page.title_and_subtitle(ctx.lang());
+    let (title, base_sub) = state.page.title_and_subtitle(ctx.lang());
+    let subtitle = if ctx.cfg.dementia_mode {
+        state.fun.dementia_confused_subtitle.unwrap_or(base_sub)
+    } else {
+        base_sub
+    };
     c.draw_text(title, SIDEBAR_W + 20.0, 9.0, 17.0, true, p.text_primary);
     c.draw_text_clipped(
         subtitle,

@@ -180,6 +180,30 @@ pub fn build_palette_items(
 
     items.push(PaletteItem {
         label: lang
+            .tr("Toggle Dementia Mode (Settings Amnesia)", "Режим «Деменция» (забывает настройки)")
+            .into(),
+        keywords: "dementia amnesia forget chaos fun деменция дименция склероз забыл".into(),
+        action: Action::ToggleDementiaMode,
+    });
+    items.push(PaletteItem {
+        label: lang
+            .tr("Toggle Dopamine Pit (Gray Void + Clicker)", "Режим «Дофаминовая яма» (серость + доза)")
+            .into(),
+        keywords: "dopamine pit gray void clicker chaos fun дофамин дофаминовая яма доза".into(),
+        action: Action::ToggleDopaminePit,
+    });
+    if cfg.dopamine_pit {
+        items.push(PaletteItem {
+            label: lang
+                .tr("Claim Dopamine Hit (+Color Burst)", "Получить дозу дофамина (+краски)")
+                .into(),
+            keywords: "dopamine hit boost click доза дофамин".into(),
+            action: Action::ClaimDopamineHit,
+        });
+    }
+
+    items.push(PaletteItem {
+        label: lang
             .tr("Switch Language (EN / RU)", "Переключить язык (RU / EN)")
             .into(),
         keywords: "language lang ru en язык".into(),

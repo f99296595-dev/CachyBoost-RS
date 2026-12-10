@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use crate::benchmarks::{BenchId, BenchResult};
 use crate::config::{AppConfig, Lang};
 use crate::desktop::is_desktop_installed;
+use crate::fun_modes::FunModesState;
 use crate::gaming::{GamingEcosystem, HudPreset};
 use crate::integrations::SystemIntegrations;
 use crate::processes::ProcEntry;
@@ -384,6 +385,8 @@ pub struct AppUiState {
     pub palette_open: bool,
     pub palette_query: String,
     pub palette_selected: usize,
+    // Chaos / Fun Modes
+    pub fun: FunModesState,
     // Toast
     pub status_toast: Option<String>,
 }
@@ -422,6 +425,7 @@ impl Default for AppUiState {
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
+            fun: FunModesState::default(),
             status_toast: None,
         }
     }
