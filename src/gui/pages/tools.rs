@@ -348,38 +348,38 @@ pub fn render_settings(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, c
     );
 
     // Right column quick actions
-    let rx = gcard.x + gcard.w - 244.0;
+    let rx = gcard.x + gcard.w - 254.0;
     let desk_lbl = if cfg!(windows) {
         if state.desktop_installed {
-            ctx.tr("Start Menu Shortcut (Remove)", "Ярлык в Пуск (удалить)")
+            ctx.tr("Remove Start Shortcut", "Удалить ярлык из Пуск")
         } else {
             ctx.tr("Add to Start Menu", "Добавить в меню Пуск")
         }
     } else if state.desktop_installed {
-        ctx.tr("KDE Menu Icon Installed (Remove)", "Ярлык KDE установлен (удалить)")
+        ctx.tr("Remove KDE Shortcut", "Удалить ярлык KDE")
     } else {
-        ctx.tr("Add to KDE App Menu", "Добавить ярлык в меню KDE")
+        ctx.tr("Add to KDE App Menu", "Добавить ярлык KDE")
     };
     c.draw_button(
-        UiRect::new(rx, gcard.y + 42.0, 226.0, 30.0),
+        UiRect::new(rx, gcard.y + 42.0, 236.0, 30.0),
         desk_lbl,
         ButtonStyle::toggle(state.desktop_installed),
         Some(Action::ToggleDesktopEntry),
     );
     c.draw_button(
-        UiRect::new(rx, gcard.y + 82.0, 226.0, 30.0),
+        UiRect::new(rx, gcard.y + 82.0, 236.0, 30.0),
         ctx.tr("Floating Mini-HUD (Ctrl+H)", "Плавающий Mini-HUD (Ctrl+H)"),
         ButtonStyle::Normal,
         Some(Action::ToggleMiniHud),
     );
     c.draw_button(
-        UiRect::new(rx, gcard.y + 122.0, 226.0, 30.0),
+        UiRect::new(rx, gcard.y + 122.0, 236.0, 30.0),
         ctx.tr("Copy Hardware Spec", "Копировать Spec Card"),
         ButtonStyle::Primary,
         Some(Action::ExportSpecCard),
     );
     c.draw_button(
-        UiRect::new(rx, gcard.y + 162.0, 226.0, 30.0),
+        UiRect::new(rx, gcard.y + 162.0, 236.0, 30.0),
         "Ctrl+K Palette",
         ButtonStyle::Normal,
         Some(Action::OpenPalette),
@@ -387,23 +387,23 @@ pub fn render_settings(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, c
 
     // Chaos & Fun Modes card (toggleable ON/OFF)
     let fy = gcard.y + gcard.h + gap;
-    let fcard = UiRect::new(area.x, fy, area.w, (area.y + area.h - fy).clamp(92.0, 108.0));
+    let fcard = UiRect::new(area.x, fy, area.w, (area.y + area.h - fy).clamp(90.0, 96.0));
     c.draw_card(fcard, false);
     c.draw_text(
         ctx.tr("Chaos & Fun Modes (Toggleable)", "Режимы хаоса и фана (вкл / выкл)"),
         fcard.x + 18.0,
-        fcard.y + 12.0,
-        14.0,
+        fcard.y + 10.0,
+        13.5,
         true,
         p.text_primary,
     );
     c.draw_text_clipped(
         ctx.tr(
-            "100% safe UI-only modes: Dementia resets/shuffles settings & tabs; Dopamine Pit drains colors into gray void.",
-            "Безопасные UI-режимы: «Деменция» сбрасывает и путает настройки; «Дофаминовая яма» выцветает в серую пустоту.",
+            "100% safe UI-only modes: Dementia resets/shuffles settings & restores on OFF; Dopamine Pit drains colors (Ctrl+D for hit).",
+            "Безопасные UI-режимы: «Деменция» путает настройки (при выкл. возвращает всё назад); «Дофаминовая яма» выцветает в серость (Ctrl+D).",
         ),
-        (fcard.x + 18.0, fcard.y + 34.0),
-        11.5,
+        (fcard.x + 18.0, fcard.y + 30.0),
+        11.0,
         false,
         p.text_muted,
         fcard.w - 36.0,
@@ -423,7 +423,7 @@ pub fn render_settings(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, c
     } else {
         ctx.tr("Dopamine Pit: OFF", "Дофаминовая яма: ВЫКЛ").to_string()
     };
-    let btn_y = fcard.y + 56.0;
+    let btn_y = fcard.y + 52.0;
     c.draw_button(
         UiRect::new(fcard.x + 18.0, btn_y, 232.0, 32.0),
         dem_lbl,

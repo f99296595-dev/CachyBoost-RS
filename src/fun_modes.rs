@@ -27,9 +27,22 @@ pub struct DopamineSpark {
 }
 
 #[derive(Clone, Debug)]
+struct DementiaBaseline {
+    lang: Lang,
+    theme: String,
+    surface_style: SurfaceStyle,
+    corner_style: CornerStyle,
+    temp_unit: TempUnit,
+    compact_density: bool,
+    chart_window: ChartWindow,
+    poll_ms: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct FunModesState {
     rng: u64,
     next_dementia: Instant,
+    dementia_baseline: Option<DementiaBaseline>,
     pub dementia_events: u32,
     pub dementia_confused_subtitle: Option<&'static str>,
     pub dopamine_level: f32,
@@ -49,6 +62,7 @@ impl Default for FunModesState {
         Self {
             rng: seed.max(1),
             next_dementia: now + Duration::from_secs(6),
+            dementia_baseline: None,
             dementia_events: 0,
             dementia_confused_subtitle: None,
             dopamine_level: 32.0,
@@ -80,10 +94,32 @@ impl FunModesState {
         ((self.next_u64() >> 40) as f32) / ((1u64 << 24) as f32)
     }
 
-    pub fn on_dementia_toggled(&mut self, enabled: bool) {
+    pub fn on_dementia_toggled(&mut self, cfg: &mut AppConfig) {
         self.next_dementia = Instant::now() + Duration::from_secs(5);
-        if !enabled {
+        if cfg.dementia_mode {
+            // Snapshot user's real cosmetic preferences so turning Dementia OFF restores everything cleanly.
+            self.dementia_baseline = Some(DementiaBaseline {
+                lang: cfg.lang,
+                theme: cfg.theme.clone(),
+                surface_style: cfg.surface_style,
+                corner_style: cfg.corner_style,
+                temp_unit: cfg.temp_unit,
+                compact_density: cfg.compact_density,
+                chart_window: cfg.chart_window,
+                poll_ms: cfg.poll_ms,
+            });
+        } else {
             self.dementia_confused_subtitle = None;
+            if let Some(base) = self.dementia_baseline.take() {
+                cfg.lang = base.lang;
+                cfg.theme = base.theme;
+                cfg.surface_style = base.surface_style;
+                cfg.corner_style = base.corner_style;
+                cfg.temp_unit = base.temp_unit;
+                cfg.compact_density = base.compact_density;
+                cfg.chart_window = base.chart_window;
+                cfg.poll_ms = base.poll_ms;
+            }
         }
     }
 
@@ -433,9 +469,9 @@ pub fn render_dopamine_overlay(c: &mut UiCanvas<'_>, state: &AppUiState, lang: L
     }
 
     let bar_w = (w - SIDEBAR_W - 44.0).clamp(420.0, 660.0);
-    let bar_h = 46.0;
+    let bar_h = 42.0;
     let bar_x = SIDEBAR_W + ((w - SIDEBAR_W) - bar_w) * 0.5;
-    let bar_y = h - bar_h - 14.0;
+    let bar_y = h - bar_h - 8.0;
     let rect = UiRect::new(bar_x, bar_y, bar_w, bar_h);
 
     let in_pit = fun.dopamine_level < 15.0;
@@ -447,8 +483,8 @@ pub fn render_dopamine_overlay(c: &mut UiCanvas<'_>, state: &AppUiState, lang: L
         Rgba::rgb(0x38, 0xBD, 0xF8)
     };
 
-    c.fill_rounded_rect(rect, 11.0, Rgba(12, 16, 24, 236));
-    c.stroke_rounded_rect(rect, 11.0, neon.with_alpha(200), 1.5);
+    c.fill_rounded_rect(rect, 10.0, Rgba(12, 16, 24, 238));
+    c.stroke_rounded_rect(rect, 10.0, neon.with_alpha(205), 1.5);
 
     let meter_lbl = format!(
         "{}: {:.0}%  ·  {}: {}",
@@ -457,10 +493,10 @@ pub fn render_dopamine_overlay(c: &mut UiCanvas<'_>, state: &AppUiState, lang: L
         lang.tr("Hits", "Доз"),
         fun.dopamine_hits,
     );
-    c.draw_text(&meter_lbl, rect.x + 14.0, rect.y + 7.0, 11.5, true, neon);
+    c.draw_text(&meter_lbl, rect.x + 14.0, rect.y + 6.0, 11.5, true, neon);
     c.draw_text_clipped(
         fun.dopamine_mood_text(lang),
-        (rect.x + 14.0, rect.y + 24.0),
+        (rect.x + 14.0, rect.y + 22.0),
         10.5,
         false,
         Rgba::rgb(0xCB, 0xD5, 0xE1),
@@ -468,11 +504,11 @@ pub fn render_dopamine_overlay(c: &mut UiCanvas<'_>, state: &AppUiState, lang: L
     );
 
     // Compact live bar
-    let prog_r = UiRect::new(rect.x + 196.0, rect.y + 11.0, (rect.w - 390.0).max(60.0), 6.0);
+    let prog_r = UiRect::new(rect.x + 196.0, rect.y + 10.0, (rect.w - 390.0).max(60.0), 6.0);
     c.draw_progress_bar(prog_r, fun.dopamine_level, neon);
 
     // Glowing "Claim Dopamine Hit" button
-    let btn = UiRect::new(rect.x + rect.w - 178.0, rect.y + 8.0, 166.0, 30.0);
+    let btn = UiRect::new(rect.x + rect.w - 178.0, rect.y + 7.0, 166.0, 28.0);
     let hov = c.hovered(btn);
     c.fill_rounded_rect(btn, 8.0, if hov { neon } else { neon.with_alpha(220) });
     let btn_txt = lang.tr("+ DOPAMINE HIT", "+ ДОЗА ДОФАМИНА");
@@ -480,7 +516,7 @@ pub fn render_dopamine_overlay(c: &mut UiCanvas<'_>, state: &AppUiState, lang: L
     c.draw_text(
         btn_txt,
         btn.x + (btn.w - tw) * 0.5,
-        btn.y + 8.0,
+        btn.y + 7.0,
         11.5,
         true,
         Rgba::rgb(0x06, 0x0B, 0x12),
@@ -495,12 +531,15 @@ mod tests {
     #[test]
     fn dementia_preserves_safety_and_settings_page() {
         let mut cfg = AppConfig {
+            lang: Lang::Ru,
+            theme: "nordic_slate".into(),
             dementia_mode: true,
             dopamine_pit: true,
             safe_mode: true,
             ..Default::default()
         };
         let mut fun = FunModesState::default();
+        fun.on_dementia_toggled(&mut cfg);
         let mut page = Page::Settings;
         let mut search = String::from("firefox");
 
@@ -513,6 +552,12 @@ mod tests {
             assert!(cfg.dopamine_pit, "dementia must not reset dopamine_pit");
             assert_eq!(page, Page::Settings, "dementia must never yank user off Settings");
         }
+
+        // Turning Dementia OFF restores user's original settings cleanly
+        cfg.dementia_mode = false;
+        fun.on_dementia_toggled(&mut cfg);
+        assert_eq!(cfg.lang, Lang::Ru);
+        assert_eq!(cfg.theme, "nordic_slate");
     }
 
     #[test]

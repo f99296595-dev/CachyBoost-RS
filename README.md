@@ -115,6 +115,7 @@ cargo build --release
 | `Ctrl+R` | Start / Stop CSV Telemetry Recording |
 | `Ctrl+T` | Cycle Color Theme |
 | `Ctrl+G` | Cycle Surface Style (`Classic` / `Liquid Glass` / `Flat Minimal`) |
+| `Ctrl+D` | Claim Dopamine Hit (when *Dopamine Pit* mode is enabled) |
 | `Space` | Pause / Resume Processes list |
 | `F5` | Force refresh system integrations, Steam library & processes |
 | `1`–`9`, `0` | Jump directly between tabs |

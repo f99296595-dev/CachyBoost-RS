@@ -35,6 +35,7 @@ impl UiRect {
 pub enum ButtonStyle {
     Normal,
     Active,
+    ActiveLocked,
     Primary,
     Disabled,
 }
@@ -66,7 +67,11 @@ impl ButtonStyle {
 
     pub const fn toggle_if(active: bool, enabled: bool) -> Self {
         if !enabled {
-            Self::Disabled
+            if active {
+                Self::ActiveLocked
+            } else {
+                Self::Disabled
+            }
         } else if active {
             Self::Active
         } else {
@@ -381,11 +386,18 @@ impl<'a> UiCanvas<'a> {
     ) {
         let p = self.palette;
         let rad = self.btn_radius();
-        let disabled = style == ButtonStyle::Disabled;
+        let disabled = matches!(style, ButtonStyle::Disabled | ButtonStyle::ActiveLocked);
+        let active_locked = style == ButtonStyle::ActiveLocked;
         let highlighted = matches!(style, ButtonStyle::Active | ButtonStyle::Primary);
         let hov = !disabled && action.is_some() && self.hovered(r);
 
-        let (bg, fg, border) = if disabled {
+        let (bg, fg, border) = if active_locked {
+            (
+                p.accent_primary.with_alpha(38),
+                p.text_primary,
+                p.accent_primary.with_alpha(150),
+            )
+        } else if disabled {
             (p.bg_elevated.with_alpha(120), p.text_muted, p.border.with_alpha(90))
         } else if highlighted {
             let b = if hov {
@@ -411,12 +423,13 @@ impl<'a> UiCanvas<'a> {
         };
 
         self.fill_rounded_rect(r, rad, bg);
-        self.stroke_rounded_rect(r, rad, border, 1.0);
+        self.stroke_rounded_rect(r, rad, border, if active_locked { 1.3 } else { 1.0 });
 
-        let tw = self.measure(label, 12.5, highlighted);
+        let bold_text = highlighted || active_locked;
+        let tw = self.measure(label, 12.5, bold_text);
         let tx = (r.x + (r.w - tw) * 0.5).max(r.x + 6.0);
         let ty = r.y + (r.h - 12.5) * 0.5 - 1.0;
-        self.draw_text_clipped(label, (tx, ty), 12.5, highlighted, fg, r.w - 12.0);
+        self.draw_text_clipped(label, (tx, ty), 12.5, bold_text, fg, r.w - 12.0);
 
         if !disabled {
             if let Some(act) = action {

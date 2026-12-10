@@ -258,7 +258,7 @@ pub fn read_hwmon_sensors(unit: TempUnit) -> Vec<SensorReading> {
                 continue;
             };
             let c = raw as f32 / 1000.0;
-            if !(-20.0..=140.0).contains(&c) {
+            if !(1.0..=140.0).contains(&c) {
                 continue;
             }
             let label = read_text_once(dir.join(format!("temp{}_label", idx)))

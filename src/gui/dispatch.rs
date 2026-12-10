@@ -260,7 +260,9 @@ impl GuiApp {
             }
             Action::ToggleDementiaMode => {
                 self.cfg.dementia_mode = !self.cfg.dementia_mode;
-                self.state.fun.on_dementia_toggled(self.cfg.dementia_mode);
+                self.state.fun.on_dementia_toggled(&mut self.cfg);
+                #[cfg(windows)]
+                self.sync_win32_window_theme();
                 self.cfg.save();
                 let msg = if self.cfg.dementia_mode {
                     self.cfg.tr(
@@ -269,8 +271,8 @@ impl GuiApp {
                     )
                 } else {
                     self.cfg.tr(
-                        "Dementia Mode OFF: memory restored!",
-                        "Деменция ВЫКЛ: память вернулась, настройки в безопасности!",
+                        "Dementia Mode OFF: memory & original settings restored!",
+                        "Деменция ВЫКЛ: память и прежние настройки восстановлены!",
                     )
                 };
                 self.set_toast(msg.into());
@@ -609,6 +611,11 @@ impl GuiApp {
         }
         if s.eq_ignore_ascii_case("g") || s == "п" {
             self.handle_action(Action::CycleSurface);
+            self.request_redraw();
+            return true;
+        }
+        if (s.eq_ignore_ascii_case("d") || s == "в") && self.cfg.dopamine_pit {
+            self.handle_action(Action::ClaimDopamineHit);
             self.request_redraw();
             return true;
         }

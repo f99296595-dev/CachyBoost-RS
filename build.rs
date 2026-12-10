@@ -25,7 +25,7 @@ fn main() {
 
     let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.4.1.0" processorArchitecture="*" name="CachyBoost.RS" type="win32"/>
+  <assemblyIdentity version="0.4.2.0" processorArchitecture="*" name="CachyBoost.RS" type="win32"/>
   <description>CachyBoost-RS Native Rust Performance Control Center</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -58,8 +58,8 @@ fn main() {
         "1 ICON \"{ico}\"\n\
          1 24 \"{man}\"\n\
          1 VERSIONINFO\n\
-         FILEVERSION 0,4,1,0\n\
-         PRODUCTVERSION 0,4,1,0\n\
+         FILEVERSION 0,4,2,0\n\
+         PRODUCTVERSION 0,4,2,0\n\
          FILEFLAGSMASK 0x3fL\n\
          FILEFLAGS 0x0L\n\
          FILEOS 0x40004L\n\
@@ -72,12 +72,12 @@ fn main() {
              BEGIN\n\
                VALUE \"CompanyName\", \"CachyBoost-RS\"\n\
                VALUE \"FileDescription\", \"CachyBoost-RS Performance Control Center\"\n\
-               VALUE \"FileVersion\", \"0.4.1.0\"\n\
+               VALUE \"FileVersion\", \"0.4.2.0\"\n\
                VALUE \"InternalName\", \"cachyboost-rs\"\n\
                VALUE \"LegalCopyright\", \"MIT License\"\n\
                VALUE \"OriginalFilename\", \"cachyboost-rs.exe\"\n\
                VALUE \"ProductName\", \"CachyBoost-RS\"\n\
-               VALUE \"ProductVersion\", \"0.4.1\"\n\
+               VALUE \"ProductVersion\", \"0.4.2\"\n\
              END\n\
            END\n\
            BLOCK \"VarFileInfo\"\n\

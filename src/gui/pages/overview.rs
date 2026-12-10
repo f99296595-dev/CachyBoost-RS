@@ -279,7 +279,7 @@ pub fn render(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, ctx: &Rend
 
 fn format_net_summary(f: &crate::telemetry::TelemetryFrame) -> String {
     let mut s = format!(
-        "{} ({}) · RX {} / TX {}",
+        "{} ({}) · D:{} U:{}",
         f.net.primary_iface,
         f.net.ipv4,
         fmt_rate(f.net.rx_bps),
@@ -334,8 +334,11 @@ fn format_profile_summary(f: &crate::telemetry::TelemetryFrame) -> String {
 
 fn format_uptime_summary(f: &crate::telemetry::TelemetryFrame, lang: crate::config::Lang) -> String {
     let up = fmt_uptime(f.system.uptime_sec, lang);
-    match f.system.fans.first() {
-        Some((_, rpm)) => format!("{}  ·  Fan: {} RPM", up, rpm),
-        None => up,
+    if let Some((_, rpm)) = f.system.fans.iter().find(|(_, rpm)| *rpm > 0) {
+        format!("{}  ·  Fan: {} RPM", up, rpm)
+    } else if !f.system.fans.is_empty() {
+        format!("{}  ·  Fan: {}", up, lang.tr("Idle", "Тихий"))
+    } else {
+        up
     }
 }

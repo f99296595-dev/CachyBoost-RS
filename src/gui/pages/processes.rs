@@ -208,10 +208,17 @@ pub fn render(c: &mut UiCanvas<'_>, area: UiRect, state: &mut AppUiState, ctx: &
     }
 
     let hint = if cfg.safe_mode {
-        ctx.tr(
-            "Right-click row for menu · unlock Safe Mode in Performance for SIGTERM/SIGKILL",
-            "ПКМ по строке = меню · разблокируйте защиту в «Производительности» для SIGTERM/SIGKILL",
-        )
+        if cfg!(windows) {
+            ctx.tr(
+                "Right-click row for menu · unlock Safe Mode in Performance for End Task / Force Kill",
+                "ПКМ по строке = меню · разблокируйте защиту в «Производительности» для завершения процессов",
+            )
+        } else {
+            ctx.tr(
+                "Right-click row for menu · unlock Safe Mode in Performance for SIGTERM/SIGKILL",
+                "ПКМ по строке = меню · разблокируйте защиту в «Производительности» для SIGTERM/SIGKILL",
+            )
+        }
     } else {
         ctx.tr(
             "Right-click row for quick menu · Scroll wheel to browse · Shield = protected process",
@@ -247,12 +254,21 @@ pub fn render_context_menu(c: &mut UiCanvas<'_>, menu: &ProcContextMenu, ctx: &R
     c.draw_line(mr.x + 8.0, mr.y + 29.0, mr.x + mr.w - 8.0, mr.y + 29.0, p.border, 1.0);
 
     let can_sig = !ctx.cfg.safe_mode && !menu.is_protected;
-    let items = [
-        (ctx.tr("Copy PID", "Копировать PID"), Action::ProcCopyPid(menu.pid), true),
-        (ctx.tr("Lower Priority (nice +5)", "Понизить приоритет (nice +5)"), Action::ProcRenice, can_sig),
-        (ctx.tr("Terminate (SIGTERM)", "Завершить (SIGTERM)"), Action::ProcTerm, can_sig),
-        (ctx.tr("Force Kill (SIGKILL)", "Убить принудительно (SIGKILL)"), Action::ProcKill, can_sig),
-    ];
+    let items = if cfg!(windows) {
+        [
+            (ctx.tr("Copy PID", "Копировать PID"), Action::ProcCopyPid(menu.pid), true),
+            (ctx.tr("Lower Priority", "Понизить приоритет"), Action::ProcRenice, can_sig),
+            (ctx.tr("End Task (Graceful)", "Закрыть окно (End Task)"), Action::ProcTerm, can_sig),
+            (ctx.tr("Force Kill Process", "Убить принудительно"), Action::ProcKill, can_sig),
+        ]
+    } else {
+        [
+            (ctx.tr("Copy PID", "Копировать PID"), Action::ProcCopyPid(menu.pid), true),
+            (ctx.tr("Lower Priority (nice +5)", "Понизить приоритет (nice +5)"), Action::ProcRenice, can_sig),
+            (ctx.tr("Terminate (SIGTERM)", "Завершить (SIGTERM)"), Action::ProcTerm, can_sig),
+            (ctx.tr("Force Kill (SIGKILL)", "Убить принудительно (SIGKILL)"), Action::ProcKill, can_sig),
+        ]
+    };
 
     let mut iy = mr.y + 34.0;
     for (lbl, act, enabled) in items {

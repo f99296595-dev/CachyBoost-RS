@@ -59,10 +59,19 @@ impl BenchId {
                 "Sequential 64 MiB read/write stream",
                 "Последовательный поток чтения/записи 64 MiB",
             ),
-            Self::Storage => lang.tr(
-                "Safe 128 MiB fsync write + uncached read (~/.cache, 0600)",
-                "Безопасный тест 128 MiB fsync write + read без кэша (~/.cache, 0600)",
-            ),
+            Self::Storage => {
+                if cfg!(windows) {
+                    lang.tr(
+                        "Safe 128 MiB flushed write + read (%LOCALAPPDATA%)",
+                        "Безопасный тест 128 MiB записи/чтения (%LOCALAPPDATA%)",
+                    )
+                } else {
+                    lang.tr(
+                        "Safe 128 MiB fsync write + uncached read (~/.cache, 0600)",
+                        "Безопасный тест 128 MiB fsync write + read без кэша (~/.cache, 0600)",
+                    )
+                }
+            }
         }
     }
 
