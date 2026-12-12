@@ -8,7 +8,7 @@ use super::canvas::{UiCanvas, UiRect};
 use super::state::Page;
 
 impl<'a> UiCanvas<'a> {
-    /// Crisp 14x14 Retina-scaled vector icon for each of the 12 sidebar pages.
+    /// Crisp 14x14 Retina-scaled vector icon for each sidebar page.
     pub fn draw_nav_icon(&mut self, page: Page, x: f32, y: f32, col: Rgba) {
         let tx = self.tx();
         match page {
@@ -18,6 +18,20 @@ impl<'a> UiCanvas<'a> {
                 self.fill_rounded_rect(UiRect::new(x + 8.0, y + 1.0, 5.0, 5.0), 1.2, col);
                 self.fill_rounded_rect(UiRect::new(x + 1.0, y + 8.0, 5.0, 5.0), 1.2, col);
                 self.fill_rounded_rect(UiRect::new(x + 8.0, y + 8.0, 5.0, 5.0), 1.2, col);
+            }
+            Page::Monitor => {
+                let points = [
+                    (0.5, 7.0),
+                    (3.5, 7.0),
+                    (5.5, 1.5),
+                    (8.5, 12.5),
+                    (10.5, 7.0),
+                    (13.5, 7.0),
+                ];
+                for pair in points.windows(2) {
+                    let [(x0, y0), (x1, y1)] = [pair[0], pair[1]];
+                    self.draw_line(x + x0, y + y0, x + x1, y + y1, col, 1.5);
+                }
             }
             Page::Cpu => {
                 // Microchip with pins
@@ -56,6 +70,10 @@ impl<'a> UiCanvas<'a> {
                     self.draw_circle(x + 2.2, y + ry, 1.1, col);
                     self.draw_line(x + 5.0, y + ry, x + 12.5, y + ry, col, 1.5);
                 }
+            }
+            Page::Robux => {
+                self.stroke_circle(x + 7.0, y + 7.0, 5.8, col, 1.4);
+                self.draw_text("$", x + 4.0, y + 1.5, 10.0, true, col);
             }
             Page::Gaming => {
                 // Gamepad controller

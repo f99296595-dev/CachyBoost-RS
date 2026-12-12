@@ -190,7 +190,7 @@ impl ChartWindow {
         }
     }
 
-    pub const fn samples(self) -> usize {
+    pub const fn seconds(self) -> usize {
         self as usize
     }
 
@@ -200,6 +200,18 @@ impl ChartWindow {
             Self::Medium => "3m",
             Self::Long => "5m",
         }
+    }
+}
+
+pub const MIN_POLL_MS: u64 = 250;
+pub const MAX_POLL_MS: u64 = 5000;
+pub const POLL_PRESETS: [u64; 4] = [MIN_POLL_MS, 500, 1000, 2000];
+
+pub fn poll_label(ms: u64, lang: Lang) -> String {
+    if ms % 1000 == 0 {
+        format!("{} {}", ms / 1000, lang.tr("s", "с"))
+    } else {
+        format!("{} {}", ms, lang.tr("ms", "мс"))
     }
 }
 
@@ -217,6 +229,7 @@ pub struct AppConfig {
     pub compact_density: bool,
     pub chart_window: ChartWindow,
     pub alerts_enabled: bool,
+    pub robux_auto: bool,
     pub dementia_mode: bool,
     pub dopamine_pit: bool,
     pub win_w: u32,
@@ -237,6 +250,7 @@ impl Default for AppConfig {
             compact_density: false,
             chart_window: ChartWindow::Short,
             alerts_enabled: true,
+            robux_auto: true,
             dementia_mode: false,
             dopamine_pit: false,
             win_w: 1280,
@@ -265,6 +279,10 @@ pub fn config_path() -> PathBuf {
 }
 
 impl AppConfig {
+    pub fn poll_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.poll_ms.clamp(MIN_POLL_MS, MAX_POLL_MS))
+    }
+
     pub const fn tr<'a>(&self, en: &'a str, ru: &'a str) -> &'a str {
         self.lang.tr(en, ru)
     }
@@ -293,7 +311,7 @@ impl AppConfig {
             cfg.corner_style = v;
         }
         if let Some(v) = extract_u64(txt, "poll_ms") {
-            cfg.poll_ms = v.clamp(250, 5000);
+            cfg.poll_ms = v.clamp(MIN_POLL_MS, MAX_POLL_MS);
         }
         if let Some(v) = extract_str(txt, "temp_unit").and_then(|s| TempUnit::parse(&s)) {
             cfg.temp_unit = v;
@@ -311,6 +329,9 @@ impl AppConfig {
         }
         if let Some(v) = extract_bool(txt, "alerts_enabled") {
             cfg.alerts_enabled = v;
+        }
+        if let Some(v) = extract_bool(txt, "robux_auto") {
+            cfg.robux_auto = v;
         }
         if let Some(v) = extract_bool(txt, "dementia_mode") {
             cfg.dementia_mode = v;
@@ -347,6 +368,7 @@ impl AppConfig {
                \"compact_density\": {compact},\n  \
                \"chart_window\": {win},\n  \
                \"alerts_enabled\": {alerts},\n  \
+               \"robux_auto\": {auto},\n  \
                \"dementia_mode\": {dementia},\n  \
                \"dopamine_pit\": {dopamine},\n  \
                \"win_w\": {w},\n  \
@@ -356,12 +378,13 @@ impl AppConfig {
             theme = theme,
             surface = self.surface_style.as_str(),
             corner = self.corner_style.as_str(),
-            poll = self.poll_ms.clamp(250, 5000),
+            poll = self.poll_ms.clamp(MIN_POLL_MS, MAX_POLL_MS),
             unit = self.temp_unit.as_char(),
             group = self.group_processes,
             compact = self.compact_density,
-            win = self.chart_window.samples(),
+            win = self.chart_window.seconds(),
             alerts = self.alerts_enabled,
+            auto = self.robux_auto,
             dementia = self.dementia_mode,
             dopamine = self.dopamine_pit,
             w = self.win_w.clamp(1020, 2400),
@@ -425,6 +448,7 @@ mod tests {
             chart_window: ChartWindow::Medium,
             compact_density: true,
             safe_mode: false,
+            robux_auto: false,
             ..Default::default()
         };
 
@@ -437,6 +461,7 @@ mod tests {
         assert_eq!(parsed.temp_unit, TempUnit::Fahrenheit);
         assert_eq!(parsed.chart_window, ChartWindow::Medium);
         assert!(parsed.compact_density);
+        assert!(!parsed.robux_auto);
         assert!(parsed.safe_mode, "safe_mode must always reset to true on load");
     }
 

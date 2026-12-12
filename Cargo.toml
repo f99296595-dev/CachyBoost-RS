@@ -10,6 +10,7 @@ categories = ["os::linux-apis", "os::windows-apis", "gui", "command-line-utiliti
 
 [dependencies]
 fontdue = "0.9"
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }
 softbuffer = "0.4"
 tiny-skia = "0.11"
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }

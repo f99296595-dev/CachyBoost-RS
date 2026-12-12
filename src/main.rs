@@ -1,6 +1,7 @@
 //! CachyBoost-RS — Ultra-low-RAM native HiDPI Linux & Windows Performance Control Center.
 //!
 //! - Default: native Wayland/X11/Win32 GUI (zero Qt/GTK/Electron/OpenGL/Python)
+//! - `--monitor`: live charts and synchronized inspection
 //! - `--hud`: compact borderless floating Mini-HUD
 //! - `--tui`: ultra-light terminal UI (~2.5 MiB PSS)
 //! - `--once`: instant telemetry & footprint snapshot to stdout
@@ -19,6 +20,7 @@ mod integrations;
 mod processes;
 mod recorder;
 mod ring_buffer;
+mod robux;
 mod security;
 mod sysfs;
 mod system_tools;
@@ -31,6 +33,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use config::AppConfig;
+use gui::state::Page;
 use ring_buffer::HistoryStore;
 use sysfs::{fmt_bytes, fmt_freq, fmt_rate, fmt_temp};
 use telemetry::TelemetryEngine;
@@ -41,13 +44,15 @@ enum CliCommand {
     InstallDesktop,
     UninstallDesktop,
     Once,
+    RefreshRobux,
     Tui,
     Gui {
+        page: Page,
         mini_hud: bool,
     },
     Screenshot {
         out_path: PathBuf,
-        page: usize,
+        page: Page,
         theme: Option<String>,
         surface: Option<String>,
         scale: f32,
@@ -70,15 +75,23 @@ fn parse_cli(args: &[String]) -> Result<(CliCommand, bool), String> {
     if args.iter().any(|a| a == "--once") {
         return Ok((CliCommand::Once, allow_root));
     }
+    if args.iter().any(|a| a == "--update-robux") {
+        return Ok((CliCommand::RefreshRobux, allow_root));
+    }
     if args.iter().any(|a| a == "--tui") {
         return Ok((CliCommand::Tui, allow_root));
     }
 
     let mini_hud = args.iter().any(|a| a == "--hud");
 
+    let page = if args.iter().any(|a| a == "--monitor") {
+        Page::Monitor
+    } else {
+        Page::Overview
+    };
     if let Some(pos) = args.iter().position(|a| a == "--screenshot") {
         let out = args.get(pos + 1).ok_or_else(|| {
-            "Usage: cachyboost-rs --screenshot <out.png> [--page 0..11] [--theme <id>] \
+            "Usage: cachyboost-rs --screenshot <out.png> [--page 0..13] [--theme <id>] \
              [--surface <id>] [--hud]"
                 .to_string()
         })?;
@@ -89,7 +102,8 @@ fn parse_cli(args: &[String]) -> Result<(CliCommand, bool), String> {
                 out_path,
                 page: arg_val(args, "--page")
                     .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(0),
+                    .map(Page::from_index)
+                    .unwrap_or(page),
                 theme: arg_val(args, "--theme"),
                 surface: arg_val(args, "--surface"),
                 scale: arg_val(args, "--scale")
@@ -101,7 +115,7 @@ fn parse_cli(args: &[String]) -> Result<(CliCommand, bool), String> {
         ));
     }
 
-    Ok((CliCommand::Gui { mini_hud }, allow_root))
+    Ok((CliCommand::Gui { page, mini_hud }, allow_root))
 }
 
 fn arg_val(args: &[String], flag: &str) -> Option<String> {
@@ -158,8 +172,13 @@ fn main() {
         CliCommand::InstallDesktop => run_or_exit(desktop::install_desktop_entry()),
         CliCommand::UninstallDesktop => run_or_exit(desktop::uninstall_desktop_entry()),
         CliCommand::Once => run_once(&cfg),
+        CliCommand::RefreshRobux => run_or_exit(
+            robux::refresh()
+                .map(|data| format!("Robux prices updated · ECB {}", data.fx_date))
+                .map_err(|e| e.message(cfg.lang).to_owned()),
+        ),
         CliCommand::Tui => tui::run_tui(cfg),
-        CliCommand::Gui { mini_hud } => gui::run_gui(cfg, mini_hud),
+        CliCommand::Gui { page, mini_hud } => gui::run_gui(cfg, page, mini_hud),
         CliCommand::Screenshot {
             out_path,
             page,
@@ -279,13 +298,15 @@ fn print_help() {
          \n\
          USAGE:\n\
            cachyboost-rs                       Launch native HiDPI Retina GUI\n\
+           cachyboost-rs --monitor             Open Live monitor (Ctrl+M, Space to pause)\n\
            cachyboost-rs --hud                 Launch compact borderless Floating Mini-HUD\n\
            cachyboost-rs --tui                 Launch ultra-light terminal UI (~2.5 MiB PSS)\n\
+           cachyboost-rs --update-robux        Refresh the Robux price cache and exit\n\
            cachyboost-rs --once                Print single live telemetry snapshot & exit\n\
            cachyboost-rs --install-desktop     {desk_desc}\n\
            cachyboost-rs --uninstall-desktop   Remove desktop/Start Menu shortcut\n\
            cachyboost-rs --screenshot <file>   Render GUI frame offscreen to PNG\n\
-             [--page 0..11] [--theme <id>] [--surface classic|liquid_glass|flat_minimal] [--hud]\n"
+             [--page 0..13] [--theme <id>] [--surface classic|liquid_glass|flat_minimal] [--hud]\n"
     );
 }
 
@@ -294,7 +315,6 @@ mod tests {
     use super::*;
     use crate::gaming::HudPreset;
     use crate::gui::palette::{build_palette_items, filter_palette_items};
-    use crate::gui::state::Page;
     use crate::processes::{aggregate_by_app, group_members, is_protected, terminate_pid, ProcEntry};
     use crate::ring_buffer::RingChannel;
     #[cfg(unix)]
@@ -308,16 +328,17 @@ mod tests {
     #[test]
     fn ring_channel_wraparound_and_stats() {
         let mut ch = RingChannel::new();
-        for i in 0..350 {
+        let cap = ring_buffer::HISTORY_CAP;
+        for i in 0..cap + 50 {
             ch.push(i as f32);
         }
-        assert_eq!(ch.len(), 300);
+        assert_eq!(ch.len(), cap);
         assert_eq!(ch.get(0), 50.0);
-        assert_eq!(ch.get(299), 349.0);
+        assert_eq!(ch.get(cap - 1), cap as f32 + 49.0);
         let (mn, avg, mx) = ch.stats(10).unwrap();
-        assert_eq!(mn, 340.0);
-        assert_eq!(mx, 349.0);
-        assert!((avg - 344.5).abs() < 0.01);
+        assert_eq!(mn, cap as f32 + 40.0);
+        assert_eq!(mx, cap as f32 + 49.0);
+        assert!((avg - (cap as f32 + 44.5)).abs() < 0.01);
     }
 
     #[test]
@@ -584,13 +605,40 @@ mod tests {
     }
 
     #[test]
+    fn monitor_shortcuts_and_stable_screenshot_indices() {
+        let (cmd, _) = parse_cli(&["--monitor".into()]).unwrap();
+        assert_eq!(
+            cmd,
+            CliCommand::Gui {
+                page: Page::Monitor,
+                mini_hud: false,
+            }
+        );
+        assert_eq!(Page::navigation()[1], Page::Monitor);
+        assert_eq!(Page::from_index(11), Page::Settings);
+        assert_eq!(Page::from_index(12), Page::Monitor);
+        let all = build_palette_items(&AppConfig::default(), &Default::default(), false);
+        for query in ["live monitor", "монитор"] {
+            assert!(filter_palette_items(&all, query)
+                .iter()
+                .any(|item| item.action == gui::actions::Action::Nav(Page::Monitor)));
+        }
+    }
+
+    #[test]
     fn cli_parser_and_page_indices() {
         for (i, page) in Page::ALL.iter().enumerate() {
             assert_eq!(Page::from_index(i), *page);
         }
 
         let (cmd, root) = parse_cli(&["--hud".into()]).unwrap();
-        assert_eq!(cmd, CliCommand::Gui { mini_hud: true });
+        assert_eq!(
+            cmd,
+            CliCommand::Gui {
+                page: Page::Overview,
+                mini_hud: true,
+            }
+        );
         assert!(!root);
 
         let (cmd, root) = parse_cli(&["--once".into(), "--allow-root".into()]).unwrap();

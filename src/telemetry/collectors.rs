@@ -412,6 +412,44 @@ impl MemState {
     }
 }
 
+// Keep the last valid counters across malformed or truncated /proc reads.
+fn disk_counters(line: &str) -> Option<(&str, (u64, u64))> {
+    let mut fields = line.split_ascii_whitespace();
+    let name = fields.nth(2)?;
+    // Fields 6 and 10 count sectors in units of 512 bytes.
+    let read = fields.nth(2)?.parse::<u64>().ok()?.checked_mul(512)?;
+    let written = fields.nth(3)?.parse::<u64>().ok()?.checked_mul(512)?;
+    Some((name, (read, written)))
+}
+
+fn net_counters(line: &str) -> Option<(u64, u64)> {
+    let mut fields = line.split_ascii_whitespace();
+    let rx = fields.next()?.parse().ok()?;
+    let tx = fields.nth(7)?.parse().ok()?;
+    Some((rx, tx))
+}
+
+fn byte_rates(
+    previous: &mut HashMap<String, (u64, u64, Instant)>,
+    name: &str,
+    (read, write): (u64, u64),
+    now: Instant,
+) -> (f64, f64) {
+    let Some(last) = previous.get_mut(name) else {
+        previous.insert(name.to_owned(), (read, write, now));
+        return (0.0, 0.0);
+    };
+    let (old_read, old_write, timestamp) = std::mem::replace(last, (read, write, now));
+    let dt = now.duration_since(timestamp).as_secs_f64();
+    if dt <= 0.05 {
+        return (0.0, 0.0);
+    }
+    (
+        read.saturating_sub(old_read) as f64 / dt,
+        write.saturating_sub(old_write) as f64 / dt,
+    )
+}
+
 pub(super) struct StorageState {
     pub disks_meta: Vec<DiskMeta>,
     pub prev_disk_io: HashMap<String, (u64, u64, Instant)>,
@@ -433,39 +471,22 @@ impl StorageState {
             self.last_parts_ts = now;
         }
 
-        let mut io_map: HashMap<String, (u64, u64)> = HashMap::new();
-        if let Some(raw) = reader.read_bytes("/proc/diskstats") {
-            if let Ok(s) = std::str::from_utf8(raw) {
-                for line in s.lines() {
-                    let cols: Vec<&str> = line.split_whitespace().collect();
-                    if cols.len() >= 10 {
-                        let r_sec = cols[5].parse::<u64>().unwrap_or(0);
-                        let w_sec = cols[9].parse::<u64>().unwrap_or(0);
-                        io_map.insert(
-                            cols[2].to_string(),
-                            (r_sec.saturating_mul(512), w_sec.saturating_mul(512)),
-                        );
-                    }
-                }
-            }
-        }
+        let io_map: HashMap<_, _> = reader
+            .read_bytes("/proc/diskstats")
+            .and_then(|raw| std::str::from_utf8(raw).ok())
+            .unwrap_or_default()
+            .lines()
+            .filter_map(disk_counters)
+            .collect();
 
         let mut total_r = 0.0;
         let mut total_w = 0.0;
         let mut disks = Vec::with_capacity(self.disks_meta.len());
         for dm in &self.disks_meta {
-            let mut r_bps = 0.0;
-            let mut w_bps = 0.0;
-            if let Some(&(rb, wb)) = io_map.get(&dm.name) {
-                if let Some(&(prb, pwb, pts)) = self.prev_disk_io.get(&dm.name) {
-                    let dt = now.duration_since(pts).as_secs_f64();
-                    if dt > 0.05 {
-                        r_bps = rb.saturating_sub(prb) as f64 / dt;
-                        w_bps = wb.saturating_sub(pwb) as f64 / dt;
-                    }
-                }
-                self.prev_disk_io.insert(dm.name.clone(), (rb, wb, now));
-            }
+            let (r_bps, w_bps) = io_map
+                .get(dm.name.as_str())
+                .map(|&counts| byte_rates(&mut self.prev_disk_io, &dm.name, counts, now))
+                .unwrap_or_default();
             total_r += r_bps;
             total_w += w_bps;
 
@@ -537,15 +558,15 @@ impl NetState {
                     if nic.is_empty() || nic == "lo" {
                         continue;
                     }
-                    let cols: Vec<&str> = rest.split_whitespace().collect();
-                    if cols.len() < 9 {
+                    let Some((rb, tb)) = net_counters(rest) else {
                         continue;
-                    }
-                    let rb = cols[0].parse::<u64>().unwrap_or(0);
-                    let tb = cols[8].parse::<u64>().unwrap_or(0);
+                    };
                     let is_vpn = ["tun", "tap", "wg", "throne", "tailscale", "proton", "ppp"]
                         .iter()
-                        .any(|p| nic.to_lowercase().starts_with(p));
+                        .any(|p| {
+                            nic.get(..p.len())
+                                .is_some_and(|s| s.eq_ignore_ascii_case(p))
+                        });
                     if is_vpn {
                         if vpn.is_empty() {
                             vpn = nic.to_string();
@@ -555,14 +576,9 @@ impl NetState {
                     if primary.is_empty() || (rb > 0 && nic.starts_with("wl")) {
                         primary = nic.to_string();
                     }
-                    if let Some(&(prb, ptb, pts)) = self.prev_net.get(nic) {
-                        let dt = now.duration_since(pts).as_secs_f64();
-                        if dt > 0.05 {
-                            rx_bps += rb.saturating_sub(prb) as f64 / dt;
-                            tx_bps += tb.saturating_sub(ptb) as f64 / dt;
-                        }
-                    }
-                    self.prev_net.insert(nic.to_string(), (rb, tb, now));
+                    let (rx, tx) = byte_rates(&mut self.prev_net, nic, (rb, tb), now);
+                    rx_bps += rx;
+                    tx_bps += tx;
                 }
             }
         }
@@ -805,4 +821,26 @@ pub(crate) fn unescape_mount_path(raw: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_io_counters_and_resets() {
+        let disk = "259 0 nvme0n1 12 4 100 8 3 2 50 7 0 0 0";
+        assert_eq!(disk_counters(disk), Some(("nvme0n1", (51200, 25600))));
+        assert_eq!(disk_counters("8 0 sda 1 2 bad 3 4 5 6"), None);
+        assert_eq!(net_counters("900 1 2 3 4 5 6 7 800 9"), Some((900, 800)));
+        assert_eq!(net_counters("900 1 2"), None);
+
+        let now = Instant::now();
+        let mut prev = HashMap::new();
+        let mut rates =
+            |ms, counts| byte_rates(&mut prev, "eth0", counts, now + Duration::from_millis(ms));
+        assert_eq!(rates(0, (900, 800)), (0.0, 0.0));
+        assert_eq!(rates(250, (1000, 900)), (400.0, 400.0));
+        assert_eq!(rates(2250, (5, 1500)), (0.0, 300.0));
+    }
 }

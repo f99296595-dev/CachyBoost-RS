@@ -16,7 +16,7 @@ pub fn build_palette_items(
     let lang = cfg.lang;
     let mut items = Vec::with_capacity(36);
 
-    for page in Page::ALL {
+    for page in Page::navigation() {
         items.push(PaletteItem {
             label: page.palette_label(lang).into(),
             keywords: page.palette_keywords().into(),
@@ -180,6 +180,16 @@ pub fn build_palette_items(
 
     items.push(PaletteItem {
         label: lang
+            .tr(
+                "Surprise · Shuffle settings",
+                "Сюрприз · Перемешать настройки",
+            )
+            .into(),
+        keywords: "surprise random shuffle настройки случайно сюрприз".into(),
+        action: Action::Surprise,
+    });
+    items.push(PaletteItem {
+        label: lang
             .tr("Toggle Dementia Mode (Settings Amnesia)", "Режим «Деменция» (забывает настройки)")
             .into(),
         keywords: "dementia amnesia forget chaos fun деменция дименция склероз забыл".into(),
@@ -187,7 +197,10 @@ pub fn build_palette_items(
     });
     items.push(PaletteItem {
         label: lang
-            .tr("Toggle Dopamine Pit (Gray Void + Clicker)", "Режим «Дофаминовая яма» (серость + доза)")
+            .tr(
+                "Toggle Dopamine Pit (timing game)",
+                "Режим «Дофаминовая яма» (игра на точность)",
+            )
             .into(),
         keywords: "dopamine pit gray void clicker chaos fun дофамин дофаминовая яма доза".into(),
         action: Action::ToggleDopaminePit,
@@ -195,7 +208,7 @@ pub fn build_palette_items(
     if cfg.dopamine_pit {
         items.push(PaletteItem {
             label: lang
-                .tr("Claim Dopamine Hit (+Color Burst)", "Получить дозу дофамина (+краски)")
+                .tr("Dopamine boost (Ctrl+D)", "Импульс дофамина (Ctrl+D)")
                 .into(),
             keywords: "dopamine hit boost click доза дофамин".into(),
             action: Action::ClaimDopamineHit,

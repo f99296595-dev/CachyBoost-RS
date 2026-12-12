@@ -3,14 +3,15 @@
 use crate::sysfs::{fmt_bytes, fmt_freq, fmt_rate, fmt_temp};
 
 use crate::gui::actions::Action;
-use crate::gui::canvas::{ButtonStyle, ChartSpec, UiCanvas, UiRect};
+use crate::gui::canvas::{ButtonStyle, UiCanvas, UiRect};
+use crate::gui::charts::{Charts, Metric};
 use crate::gui::state::RenderCtx;
 
 pub fn render_cpu(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_>) {
     let p = c.palette;
     let f = ctx.frame;
-    let h = ctx.history;
     let cfg = ctx.cfg;
+    let charts = Charts::new(cfg, ctx.history);
     let gap = 12.0;
 
     let top = UiRect::new(area.x, area.y, area.w, 86.0);
@@ -58,29 +59,11 @@ pub fn render_cpu(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_>) {
     let mid_y = top.y + top.h + gap;
     let mid_h = 195.0;
     let half_w = (area.w - gap) * 0.5;
-    c.draw_area_chart(
-        UiRect::new(area.x, mid_y, half_w, mid_h),
-        ChartSpec {
-            title: ctx.tr("CPU Load History", "История загрузки CPU"),
-            unit: "%",
-            channel: &h.cpu_load,
-            window: cfg.chart_window,
-            fixed_max: Some(100.0),
-            accent: p.accent_primary,
-            temp_unit: None,
-        },
-    );
-    c.draw_area_chart(
+    charts.draw(c, UiRect::new(area.x, mid_y, half_w, mid_h), Metric::Cpu);
+    charts.draw(
+        c,
         UiRect::new(area.x + half_w + gap, mid_y, half_w, mid_h),
-        ChartSpec {
-            title: ctx.tr("CPU Temperature", "Температура CPU"),
-            unit: " °C",
-            channel: &h.cpu_temp,
-            window: cfg.chart_window,
-            fixed_max: Some(105.0),
-            accent: p.status_warn,
-            temp_unit: Some(cfg.temp_unit),
-        },
+        Metric::CpuTemp,
     );
 
     let grid_y = mid_y + mid_h + gap;
@@ -131,8 +114,8 @@ pub fn render_cpu(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_>) {
 pub fn render_gpu(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_>) {
     let p = c.palette;
     let f = ctx.frame;
-    let h = ctx.history;
     let cfg = ctx.cfg;
+    let charts = Charts::new(cfg, ctx.history);
     let gap = 12.0;
 
     let top = UiRect::new(area.x, area.y, area.w, 96.0);
@@ -219,37 +202,19 @@ pub fn render_gpu(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_>) {
     let ch_y = mem_y + mem_card.h + gap;
     let ch_h = (area.y + area.h - ch_y).max(160.0);
     let half_w = (area.w - gap) * 0.5;
-    c.draw_area_chart(
-        UiRect::new(area.x, ch_y, half_w, ch_h),
-        ChartSpec {
-            title: ctx.tr("GPU Utilization", "Загрузка GPU"),
-            unit: "%",
-            channel: &h.gpu_load,
-            window: cfg.chart_window,
-            fixed_max: Some(100.0),
-            accent: p.accent_primary,
-            temp_unit: None,
-        },
-    );
-    c.draw_area_chart(
+    charts.draw(c, UiRect::new(area.x, ch_y, half_w, ch_h), Metric::Gpu);
+    charts.draw(
+        c,
         UiRect::new(area.x + half_w + gap, ch_y, half_w, ch_h),
-        ChartSpec {
-            title: ctx.tr("GPU Temperature", "Температура GPU"),
-            unit: " °C",
-            channel: &h.gpu_temp,
-            window: cfg.chart_window,
-            fixed_max: Some(105.0),
-            accent: p.status_warn,
-            temp_unit: Some(cfg.temp_unit),
-        },
+        Metric::GpuTemp,
     );
 }
 
 pub fn render_memory(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_>) {
     let p = c.palette;
     let f = ctx.frame;
-    let h = ctx.history;
     let cfg = ctx.cfg;
+    let charts = Charts::new(cfg, ctx.history);
     let gap = 12.0;
 
     let top = UiRect::new(area.x, area.y, area.w, 152.0);
@@ -359,37 +324,19 @@ pub fn render_memory(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_>) {
     let cy = zy + zcard.h + gap;
     let ch = (area.y + area.h - cy).max(160.0);
     let half_w = (area.w - gap) * 0.5;
-    c.draw_area_chart(
-        UiRect::new(area.x, cy, half_w, ch),
-        ChartSpec {
-            title: ctx.tr("RAM Usage (%)", "Использование RAM (%)"),
-            unit: "%",
-            channel: &h.ram_pct,
-            window: cfg.chart_window,
-            fixed_max: Some(100.0),
-            accent: p.accent_primary,
-            temp_unit: None,
-        },
-    );
-    c.draw_area_chart(
+    charts.draw(c, UiRect::new(area.x, cy, half_w, ch), Metric::Ram);
+    charts.draw(
+        c,
         UiRect::new(area.x + half_w + gap, cy, half_w, ch),
-        ChartSpec {
-            title: ctx.tr("Swap Usage (%)", "Использование Swap (%)"),
-            unit: "%",
-            channel: &h.swap_pct,
-            window: cfg.chart_window,
-            fixed_max: Some(100.0),
-            accent: p.accent_secondary,
-            temp_unit: None,
-        },
+        Metric::Swap,
     );
 }
 
 pub fn render_storage(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_>) {
     let p = c.palette;
     let f = ctx.frame;
-    let h = ctx.history;
     let cfg = ctx.cfg;
+    let charts = Charts::new(cfg, ctx.history);
     let gap = 12.0;
 
     let dcard = UiRect::new(area.x, area.y, area.w, 155.0);
@@ -468,28 +415,10 @@ pub fn render_storage(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_>) {
     let cy = py + pcard.h + gap;
     let ch = (area.y + area.h - cy).max(145.0);
     let half_w = (area.w - gap) * 0.5;
-    c.draw_area_chart(
-        UiRect::new(area.x, cy, half_w, ch),
-        ChartSpec {
-            title: ctx.tr("Disk Read (MiB/s)", "Чтение с диска (MiB/s)"),
-            unit: " MiB/s",
-            channel: &h.disk_read_mbps,
-            window: cfg.chart_window,
-            fixed_max: None,
-            accent: p.accent_secondary,
-            temp_unit: None,
-        },
-    );
-    c.draw_area_chart(
+    charts.draw(c, UiRect::new(area.x, cy, half_w, ch), Metric::DiskRead);
+    charts.draw(
+        c,
         UiRect::new(area.x + half_w + gap, cy, half_w, ch),
-        ChartSpec {
-            title: ctx.tr("Disk Write (MiB/s)", "Запись на диск (MiB/s)"),
-            unit: " MiB/s",
-            channel: &h.disk_write_mbps,
-            window: cfg.chart_window,
-            fixed_max: None,
-            accent: p.accent_primary,
-            temp_unit: None,
-        },
+        Metric::DiskWrite,
     );
 }

@@ -17,7 +17,7 @@ use crate::telemetry::TelemetryFrame;
 use super::actions::Action;
 use super::canvas::UiRect;
 
-/// All 12 top-level navigation pages (single source of truth for sidebar, header & palette).
+/// Navigation pages. Keep ALL in stable screenshot index order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Overview,
@@ -32,10 +32,12 @@ pub enum Page {
     Benchmarks,
     Diagnostics,
     Settings,
+    Monitor,
+    Robux,
 }
 
 impl Page {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Overview,
         Self::Cpu,
         Self::Gpu,
@@ -48,33 +50,32 @@ impl Page {
         Self::Benchmarks,
         Self::Diagnostics,
         Self::Settings,
+        Self::Monitor,
+        Self::Robux,
     ];
 
-    pub const fn from_index(idx: usize) -> Self {
-        match idx {
-            0 => Self::Overview,
-            1 => Self::Cpu,
-            2 => Self::Gpu,
-            3 => Self::Memory,
-            4 => Self::Storage,
-            5 => Self::Processes,
-            6 => Self::Gaming,
-            7 => Self::Performance,
-            8 => Self::System,
-            9 => Self::Benchmarks,
-            10 => Self::Diagnostics,
-            _ => Self::Settings,
-        }
+    pub fn from_index(idx: usize) -> Self {
+        Self::ALL.get(idx).copied().unwrap_or(Self::Settings)
+    }
+
+    pub fn navigation() -> [Self; 14] {
+        let mut pages = Self::ALL;
+        // Keep screenshot indices stable while grouping related pages in the UI.
+        pages[1..=12].rotate_right(1);
+        pages[8..].rotate_right(1);
+        pages
     }
 
     pub const fn nav_label(self, lang: Lang) -> &'static str {
         match self {
             Self::Overview => lang.tr("Overview", "Обзор"),
+            Self::Monitor => lang.tr("Live monitor", "Живой монитор"),
             Self::Cpu => lang.tr("CPU", "Процессор"),
             Self::Gpu => lang.tr("GPU", "Видеокарта"),
             Self::Memory => lang.tr("Memory", "Память"),
             Self::Storage => lang.tr("Storage", "Накопители"),
             Self::Processes => lang.tr("Processes", "Процессы"),
+            Self::Robux => lang.tr("Robux prices", "Цены Robux"),
             Self::Gaming => lang.tr("Gaming Hub", "Игры"),
             Self::Performance => lang.tr("Performance", "Производительность"),
             Self::System => lang.tr("System", "Система"),
@@ -91,6 +92,13 @@ impl Page {
                 lang.tr(
                     "Live system telemetry & quick navigation",
                     "Сводная телеметрия и быстрая навигация",
+                ),
+            ),
+            Self::Monitor => (
+                self.nav_label(lang),
+                lang.tr(
+                    "Hover to compare readings · Space to pause",
+                    "Наведите курсор для сравнения · Пробел для паузы",
                 ),
             ),
             Self::Cpu => (
@@ -163,6 +171,13 @@ impl Page {
                     )
                 },
             ),
+            Self::Robux => (
+                self.nav_label(lang),
+                lang.tr(
+                    "Web packs · Regional estimates",
+                    "Пакеты на сайте Roblox · Сравнение регионов",
+                ),
+            ),
             Self::Gaming => (
                 lang.tr("Gaming Hub", "Игры (Gaming Hub)"),
                 if cfg!(windows) {
@@ -223,7 +238,7 @@ impl Page {
                 lang.tr("Settings", "Настройки"),
                 lang.tr(
                     "Appearance & Design, language, density & export",
-                    "Appearance & Design, язык, плотность и экспорт",
+                    "Оформление, язык, игровые режимы и экспорт",
                 ),
             ),
         }
@@ -232,11 +247,13 @@ impl Page {
     pub const fn palette_label(self, lang: Lang) -> &'static str {
         match self {
             Self::Overview => lang.tr("Go to: Overview", "Перейти: Обзор"),
+            Self::Monitor => lang.tr("Live monitor (Ctrl+M)", "Живой монитор (Ctrl+M)"),
             Self::Cpu => lang.tr("Go to: CPU", "Перейти: Процессор (CPU)"),
             Self::Gpu => lang.tr("Go to: GPU", "Перейти: Видеокарта (GPU)"),
             Self::Memory => lang.tr("Go to: Memory", "Перейти: Память (RAM/ZRAM)"),
             Self::Storage => lang.tr("Go to: Storage", "Перейти: Накопители"),
             Self::Processes => lang.tr("Go to: Processes", "Перейти: Процессы"),
+            Self::Robux => lang.tr("Compare Robux prices", "Сравнить цены Robux"),
             Self::Gaming => lang.tr("Go to: Gaming Hub", "Перейти: Игры (Gaming Hub)"),
             Self::Performance => lang.tr("Go to: Performance", "Перейти: Производительность"),
             Self::System => {
@@ -258,11 +275,13 @@ impl Page {
     pub const fn palette_keywords(self) -> &'static str {
         match self {
             Self::Overview => "overview home dashboard обзор",
+            Self::Monitor => "live monitor charts network telemetry монитор графики сеть",
             Self::Cpu => "cpu processor cores процессор",
             Self::Gpu => "gpu amd intel vram lact видеокарта",
             Self::Memory => "memory ram swap zram память озу",
             Self::Storage => "storage disk nvme btrfs диски накопители",
             Self::Processes => "processes kill pid group процессы",
+            Self::Robux => "robux roblox prices region роблокс робуксы цена регион",
             Self::Gaming => "gaming steam gamemode mangohud игры",
             Self::Performance => "performance tuned scx sched_ext hz display производительность",
             Self::System => "system updates aur pacman snapper btrfs система",
@@ -350,8 +369,9 @@ pub struct ProcContextMenu {
 pub struct AppUiState {
     pub page: Page,
     pub mini_hud: bool,
+    pub paused_monitor: Option<HistoryStore>,
     pub overview_chart_group: OverviewChartGroup,
-    pub recording_samples: Option<u64>,
+    pub recording_secs: Option<u64>,
     pub desktop_installed: bool,
     // Processes
     pub search_query: String,
@@ -366,6 +386,7 @@ pub struct AppUiState {
     pub proc_row_rects: Vec<(UiRect, i32, String, bool)>,
     // Diagnostics live hwmon sensors
     pub hwmon_sensors: Vec<SensorReading>,
+    pub robux: super::pages::robux::Comparison,
     // Gaming Hub
     pub gaming_gamemode: bool,
     pub gaming_mangohud: bool,
@@ -396,8 +417,9 @@ impl Default for AppUiState {
         Self {
             page: Page::Overview,
             mini_hud: false,
+            paused_monitor: None,
             overview_chart_group: OverviewChartGroup::Core,
-            recording_samples: None,
+            recording_secs: None,
             desktop_installed: is_desktop_installed(),
             search_query: String::new(),
             search_focused: false,
@@ -410,6 +432,7 @@ impl Default for AppUiState {
             proc_ctx_menu: None,
             proc_row_rects: Vec::new(),
             hwmon_sensors: Vec::new(),
+            robux: Default::default(),
             gaming_gamemode: true,
             gaming_mangohud: true,
             gaming_wayland: false,

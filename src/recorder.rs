@@ -20,7 +20,7 @@ disk_read_mbps,disk_write_mbps,net_rx_mbps,net_tx_mbps";
 pub struct TelemetryRecorder {
     writer: BufWriter<File>,
     pub path: PathBuf,
-    pub samples: u64,
+    samples: u64,
     start: Instant,
 }
 
@@ -40,6 +40,10 @@ impl TelemetryRecorder {
             samples: 0,
             start: Instant::now(),
         })
+    }
+
+    pub fn elapsed_secs(&self) -> u64 {
+        self.start.elapsed().as_secs()
     }
 
     pub fn push(&mut self, f: &TelemetryFrame) {

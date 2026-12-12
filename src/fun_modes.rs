@@ -2,12 +2,14 @@
 //! - **Dementia Mode (`dementia_mode`)**: periodically "forgets" visual settings, resets/shuffles
 //!   themes/surfaces/units/language, and wanders tabs (never touches OS state or `safe_mode`).
 //! - **Dopamine Pit (`dopamine_pit`)**: drains screen saturation & brightness into bleak monochrome
-//!   gloom as dopamine decays to 0%, with a glowing "Dopamine Hit" button, tolerance scaling, and
+//!   gloom as dopamine decays to 0%, with a glowing "Dopamine Hit" button, a timing challenge, and
 //!   neon burst particles.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::config::{AppConfig, ChartWindow, CornerStyle, Lang, SurfaceStyle, TempUnit};
+use crate::config::{
+    AppConfig, ChartWindow, CornerStyle, Lang, SurfaceStyle, TempUnit, POLL_PRESETS,
+};
 use crate::gui::actions::Action;
 use crate::gui::canvas::{UiCanvas, UiRect};
 use crate::gui::chrome::SIDEBAR_W;
@@ -27,7 +29,7 @@ pub struct DopamineSpark {
 }
 
 #[derive(Clone, Debug)]
-struct DementiaBaseline {
+struct VisualPreferences {
     lang: Lang,
     theme: String,
     surface_style: SurfaceStyle,
@@ -38,15 +40,57 @@ struct DementiaBaseline {
     poll_ms: u64,
 }
 
+impl VisualPreferences {
+    fn capture(cfg: &AppConfig) -> Self {
+        Self {
+            lang: cfg.lang,
+            theme: cfg.theme.clone(),
+            surface_style: cfg.surface_style,
+            corner_style: cfg.corner_style,
+            temp_unit: cfg.temp_unit,
+            compact_density: cfg.compact_density,
+            chart_window: cfg.chart_window,
+            poll_ms: cfg.poll_ms,
+        }
+    }
+
+    fn restore(self, cfg: &mut AppConfig) {
+        cfg.lang = self.lang;
+        cfg.theme = self.theme;
+        cfg.surface_style = self.surface_style;
+        cfg.corner_style = self.corner_style;
+        cfg.temp_unit = self.temp_unit;
+        cfg.compact_density = self.compact_density;
+        cfg.chart_window = self.chart_window;
+        cfg.poll_ms = self.poll_ms;
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SurpriseBackup {
+    visual: VisualPreferences,
+    group_processes: bool,
+    dopamine_pit: bool,
+    dementia_baseline: Option<VisualPreferences>,
+}
+
+const TARGET_LOW: f32 = 35.0;
+const TARGET_HIGH: f32 = 55.0;
+const COOLDOWN: Duration = Duration::from_millis(650);
+pub const PIT_HEIGHT: f32 = 100.0;
+
 #[derive(Clone, Debug)]
 pub struct FunModesState {
     rng: u64,
     next_dementia: Instant,
-    dementia_baseline: Option<DementiaBaseline>,
+    dementia_baseline: Option<VisualPreferences>,
     pub dementia_events: u32,
     pub dementia_confused_subtitle: Option<&'static str>,
     pub dopamine_level: f32,
-    pub dopamine_hits: u32,
+    surprise_backup: Option<SurpriseBackup>,
+    streak: u32,
+    best_streak: u32,
+    last_hit: Option<Instant>,
     last_dopamine_tick: Instant,
     pub sparks: Vec<DopamineSpark>,
 }
@@ -65,8 +109,11 @@ impl Default for FunModesState {
             dementia_baseline: None,
             dementia_events: 0,
             dementia_confused_subtitle: None,
-            dopamine_level: 32.0,
-            dopamine_hits: 0,
+            dopamine_level: 72.0,
+            surprise_backup: None,
+            streak: 0,
+            best_streak: 0,
+            last_hit: None,
             last_dopamine_tick: now,
             sparks: Vec::new(),
         }
@@ -94,43 +141,74 @@ impl FunModesState {
         ((self.next_u64() >> 40) as f32) / ((1u64 << 24) as f32)
     }
 
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            dementia_baseline: cfg.dementia_mode.then(|| VisualPreferences::capture(cfg)),
+            ..Self::default()
+        }
+    }
+
     pub fn on_dementia_toggled(&mut self, cfg: &mut AppConfig) {
         self.next_dementia = Instant::now() + Duration::from_secs(5);
+        self.dementia_confused_subtitle = None;
         if cfg.dementia_mode {
-            // Snapshot user's real cosmetic preferences so turning Dementia OFF restores everything cleanly.
-            self.dementia_baseline = Some(DementiaBaseline {
-                lang: cfg.lang,
-                theme: cfg.theme.clone(),
-                surface_style: cfg.surface_style,
-                corner_style: cfg.corner_style,
-                temp_unit: cfg.temp_unit,
-                compact_density: cfg.compact_density,
-                chart_window: cfg.chart_window,
-                poll_ms: cfg.poll_ms,
-            });
-        } else {
-            self.dementia_confused_subtitle = None;
-            if let Some(base) = self.dementia_baseline.take() {
-                cfg.lang = base.lang;
-                cfg.theme = base.theme;
-                cfg.surface_style = base.surface_style;
-                cfg.corner_style = base.corner_style;
-                cfg.temp_unit = base.temp_unit;
-                cfg.compact_density = base.compact_density;
-                cfg.chart_window = base.chart_window;
-                cfg.poll_ms = base.poll_ms;
-            }
+            self.dementia_baseline = Some(VisualPreferences::capture(cfg));
+        } else if let Some(base) = self.dementia_baseline.take() {
+            base.restore(cfg);
         }
+    }
+
+    pub fn can_undo_surprise(&self) -> bool {
+        self.surprise_backup.is_some()
+    }
+
+    // Only the listed app preferences participate. Never copy security or OS state.
+    pub fn surprise(&mut self, cfg: &mut AppConfig) {
+        self.surprise_backup.get_or_insert_with(|| SurpriseBackup {
+            visual: VisualPreferences::capture(cfg),
+            group_processes: cfg.group_processes,
+            dopamine_pit: cfg.dopamine_pit,
+            dementia_baseline: self.dementia_baseline.clone(),
+        });
+        let old = THEMES.iter().position(|t| t.id == cfg.theme).unwrap_or(0);
+        let next = (old + 1 + self.next_usize(THEMES.len() - 1)) % THEMES.len();
+        cfg.theme = THEMES[next].id.into();
+        cfg.surface_style = SurfaceStyle::ALL[self.next_usize(SurfaceStyle::ALL.len())];
+        cfg.corner_style = [CornerStyle::Rounded, CornerStyle::Sharp][self.next_usize(2)];
+        cfg.lang = [Lang::Ru, Lang::En][self.next_usize(2)];
+        cfg.temp_unit = [TempUnit::Celsius, TempUnit::Fahrenheit][self.next_usize(2)];
+        cfg.compact_density = self.next_usize(2) == 1;
+        cfg.group_processes = self.next_usize(2) == 1;
+        cfg.chart_window = ChartWindow::ALL[self.next_usize(ChartWindow::ALL.len())];
+        cfg.poll_ms = POLL_PRESETS[self.next_usize(POLL_PRESETS.len())];
+        cfg.dementia_mode = self.next_usize(2) == 1;
+        cfg.dopamine_pit = self.next_usize(2) == 1;
+        self.dementia_baseline = None;
+        self.on_dementia_toggled(cfg);
+        self.on_dopamine_toggled(cfg.dopamine_pit);
+    }
+
+    pub fn undo_surprise(&mut self, cfg: &mut AppConfig) {
+        let Some(old) = self.surprise_backup.take() else {
+            return;
+        };
+        old.visual.restore(cfg);
+        cfg.group_processes = old.group_processes;
+        cfg.dopamine_pit = old.dopamine_pit;
+        cfg.dementia_mode = old.dementia_baseline.is_some();
+        self.dementia_baseline = old.dementia_baseline;
+        self.dementia_confused_subtitle = None;
+        self.next_dementia = Instant::now() + Duration::from_secs(5);
+        self.on_dopamine_toggled(cfg.dopamine_pit);
     }
 
     pub fn on_dopamine_toggled(&mut self, enabled: bool) {
         self.last_dopamine_tick = Instant::now();
+        self.last_hit = None;
+        self.streak = 0;
+        self.sparks.clear();
         if enabled {
-            // Start slightly above zero so the user visibly watches colors drain into the pit.
-            self.dopamine_level = 36.0;
-            self.dopamine_hits = 0;
-        } else {
-            self.sparks.clear();
+            self.dopamine_level = 72.0;
         }
     }
 
@@ -245,7 +323,7 @@ impl FunModesState {
             6 => {
                 // Forget chart window / poll interval
                 cfg.chart_window = ChartWindow::ALL[self.next_usize(ChartWindow::ALL.len())];
-                let polls = [500u64, 1000, 2000];
+                let polls = POLL_PRESETS;
                 cfg.poll_ms = polls[self.next_usize(polls.len())];
                 cfg.tr(
                     "Dementia: reset chart window & refresh rate. Or was it always like this?",
@@ -254,18 +332,7 @@ impl FunModesState {
                 .to_string()
             }
             _ => {
-                // Full cosmetic memory wipe (preserves safe_mode, dementia_mode, dopamine_pit!)
-                let keep_dem = cfg.dementia_mode;
-                let keep_dop = cfg.dopamine_pit;
-                let keep_safe = cfg.safe_mode;
-                let keep_w = cfg.win_w;
-                let keep_h = cfg.win_h;
-                *cfg = AppConfig::default();
-                cfg.dementia_mode = keep_dem;
-                cfg.dopamine_pit = keep_dop;
-                cfg.safe_mode = keep_safe;
-                cfg.win_w = keep_w;
-                cfg.win_h = keep_h;
+                VisualPreferences::capture(&AppConfig::default()).restore(cfg);
                 chrome_changed = true;
                 self.dementia_confused_subtitle = Some(cfg.tr(
                     "Wait... have we met before? Reset all visual settings!",
@@ -282,12 +349,35 @@ impl FunModesState {
         Some((msg, chrome_changed))
     }
 
-    /// Claim a temporary burst of neon dopamine (with growing tolerance!).
-    pub fn claim_dopamine_hit(&mut self, origin_x: f32, origin_y: f32, lang: Lang) -> String {
-        self.dopamine_hits = self.dopamine_hits.saturating_add(1);
-        let boost = (62.0 / (1.0 + self.dopamine_hits as f32 * 0.10)).max(18.0);
+    fn in_target(&self) -> bool {
+        (TARGET_LOW..=TARGET_HIGH).contains(&self.dopamine_level)
+    }
+
+    fn cooling_down(&self, now: Instant) -> bool {
+        self.last_hit
+            .is_some_and(|t| now.duration_since(t) < COOLDOWN)
+    }
+
+    pub fn claim_dopamine_hit(&mut self, origin_x: f32, origin_y: f32) {
+        self.hit_at(Instant::now(), origin_x, origin_y);
+    }
+
+    fn hit_at(&mut self, now: Instant, origin_x: f32, origin_y: f32) {
+        if self.cooling_down(now) {
+            return;
+        }
+        self.advance(now);
+        let perfect = self.in_target();
+        let boost = if perfect {
+            self.streak = self.streak.saturating_add(1);
+            self.best_streak = self.best_streak.max(self.streak);
+            36.0 + self.streak.min(4) as f32 * 2.0
+        } else {
+            self.streak = 0;
+            22.0
+        };
         self.dopamine_level = (self.dopamine_level + boost).min(100.0);
-        self.last_dopamine_tick = Instant::now();
+        self.last_hit = Some(now);
 
         const NEON: [Rgba; 6] = [
             Rgba::rgb(0x00, 0xF5, 0xD4),
@@ -298,8 +388,9 @@ impl FunModesState {
             Rgba::rgb(0x4A, 0xDE, 0x80),
         ];
 
-        for i in 0..20 {
-            let angle = (i as f32 / 20.0) * std::f32::consts::TAU + self.next_f32() * 0.4;
+        let count = if perfect { 32 } else { 10 };
+        for i in 0..count {
+            let angle = (i as f32 / count as f32) * std::f32::consts::TAU + self.next_f32() * 0.4;
             let speed = 90.0 + self.next_f32() * 190.0;
             let radius = 2.5 + self.next_f32() * 3.5;
             let life = 0.75 + self.next_f32() * 0.45;
@@ -311,92 +402,57 @@ impl FunModesState {
                 radius,
                 color: NEON[i % NEON.len()],
                 life,
-                max_life: 1.2,
+                max_life: life,
             });
         }
         if self.sparks.len() > 80 {
             let drop_n = self.sparks.len() - 80;
             self.sparks.drain(0..drop_n);
         }
-
-        if self.dopamine_hits >= 8 {
-            lang.tr(
-                "Dopamine tolerance high... the rush barely lasts now.",
-                "Толерантность выросла... доза уже почти не вставляет.",
-            )
-            .to_string()
-        } else {
-            format!(
-                "{} (+{:.0}%)",
-                lang.tr("DOPAMINE HIT!", "ДОЗА ДОФАМИНА!"),
-                boost
-            )
-        }
     }
 
-    /// Advances dopamine decay and spark physics. Returns `true` when smooth animation frames are needed.
     pub fn tick_dopamine(&mut self, active: bool) -> bool {
-        let now = Instant::now();
-        let dt = now
-            .duration_since(self.last_dopamine_tick)
-            .as_secs_f32()
-            .clamp(0.0, 0.25);
+        active && self.advance(Instant::now())
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        // Use real elapsed time even across slow telemetry ticks and minimized windows.
+        let dt = now.duration_since(self.last_dopamine_tick).as_secs_f32();
         self.last_dopamine_tick = now;
-
-        if !active {
-            self.sparks.clear();
-            return false;
-        }
-
-        let decay_per_sec = 6.0 + (self.dopamine_hits.min(14) as f32) * 0.65;
         let prev = self.dopamine_level;
-        self.dopamine_level = (self.dopamine_level - decay_per_sec * dt).max(0.0);
-
-        for sp in &mut self.sparks {
-            sp.x += sp.vx * dt;
-            sp.y += sp.vy * dt;
-            sp.vy += 320.0 * dt;
-            sp.life -= dt;
+        let decay = 7.0 + self.streak.min(6) as f32 * 0.6;
+        self.dopamine_level = (prev - decay * dt).max(0.0);
+        if self.dopamine_level < TARGET_LOW {
+            self.streak = 0;
         }
-        self.sparks.retain(|s| s.life > 0.0);
-
-        !self.sparks.is_empty() || (prev > 0.05 && self.dopamine_level != prev)
+        let had_sparks = !self.sparks.is_empty();
+        self.sparks.retain_mut(|sp| {
+            sp.life -= dt;
+            if sp.life <= 0.0 {
+                return false;
+            }
+            sp.x += sp.vx * dt;
+            sp.y += sp.vy * dt + 160.0 * dt * dt;
+            sp.vy += 320.0 * dt;
+            true
+        });
+        had_sparks || self.dopamine_level != prev
     }
 
     pub fn is_dopamine_animating(&self, active: bool) -> bool {
-        active && (!self.sparks.is_empty() || self.dopamine_level > 0.05)
-    }
-
-    pub fn dopamine_mood_text(&self, lang: Lang) -> &'static str {
-        let lvl = self.dopamine_level;
-        if lvl >= 75.0 {
-            lang.tr(
-                "PURE DOPAMINE RUSH!! (enjoy the next 3 seconds)",
-                "ЧИСТЫЙ ДОФАМИН!! (хватит примерно на 3 секунды)",
-            )
-        } else if lvl >= 40.0 {
-            lang.tr(
-                "Dopamine draining fast... need another click...",
-                "Дофамин стремительно утекает... нужен ещё клик...",
-            )
-        } else if lvl >= 15.0 {
-            lang.tr(
-                "Colors are fading. Even 165 Hz feels empty inside.",
-                "Краски тускнеют. Даже 165 Гц больше не радуют.",
-            )
-        } else {
-            lang.tr(
-                "DOPAMINE PIT. Staring at CPU graphs in a gray void.",
-                "ДОФАМИНОВАЯ ЯМА. Смотришь на графики CPU в серой пустоте.",
-            )
-        }
+        active && (!self.sparks.is_empty() || self.dopamine_level > 0.0)
     }
 }
 
 /// Fast single-pass BGRA framebuffer shader for Dopamine Pit:
 /// drains saturation + adds moody vignette as dopamine approaches 0%,
 /// or briefly boosts saturation >100% during a fresh Dopamine Hit!
-pub fn apply_dopamine_postprocess(buf_bgra: &mut [u8], width: u32, height: u32, dopamine_level: f32) {
+pub fn apply_dopamine_postprocess(
+    buf_bgra: &mut [u8],
+    width: u32,
+    height: u32,
+    dopamine_level: f32,
+) {
     let lvl = dopamine_level.clamp(0.0, 100.0);
     // Saturation fixed-point (256 = 1.0x): 0% -> 0.05x gray, 80% -> 1.0x, 100% -> 1.38x neon rush
     let sat_fp: i32 = if lvl <= 80.0 {
@@ -451,82 +507,154 @@ pub fn apply_dopamine_postprocess(buf_bgra: &mut [u8], width: u32, height: u32, 
     }
 }
 
-/// Renders the vibrant floating Dopamine Pit bar + neon burst sparks AFTER desaturation,
-/// so the glowing "Claim Dopamine Hit" button stands out vividly against the gray pit!
+/// Keep the timing challenge in its own sidebar slot, above the safety indicator.
 pub fn render_dopamine_overlay(c: &mut UiCanvas<'_>, state: &AppUiState, lang: Lang) {
+    if state.mini_hud || state.palette_open {
+        return;
+    }
     let fun = &state.fun;
-    let w = c.width();
-    let h = c.height();
-
-    // Neon burst particles
+    let r = UiRect::new(
+        12.0,
+        c.height() - 90.0 - PIT_HEIGHT,
+        SIDEBAR_W - 24.0,
+        PIT_HEIGHT,
+    );
+    let green = Rgba::rgb(0x39, 0xEF, 0xB0);
+    let neon = if fun.in_target() {
+        green
+    } else if fun.dopamine_level < TARGET_LOW {
+        Rgba::rgb(0xFF, 0x70, 0xA7)
+    } else {
+        Rgba::rgb(0x65, 0xCE, 0xFF)
+    };
+    let white = Rgba::rgb(0xEE, 0xF5, 0xFF);
+    c.fill_rounded_rect(r, 9.0, Rgba::rgb(12, 16, 24));
+    c.stroke_rounded_rect(r, 9.0, neon.with_alpha(170), 1.0);
+    let label = format!(
+        "{}  {:.0}%",
+        lang.tr("Dopamine", "Дофамин"),
+        fun.dopamine_level
+    );
+    c.draw_text(&label, r.x + 10.0, r.y + 8.0, 12.0, true, neon);
+    c.draw_text("Ctrl+D", r.x + 139.0, r.y + 9.0, 11.0, true, white);
+    let track = UiRect::new(r.x + 10.0, r.y + 28.0, r.w - 20.0, 8.0);
+    c.fill_rounded_rect(track, 4.0, Rgba::rgb(56, 65, 84));
+    let x = |v: f32| track.x + track.w * v / 100.0;
+    c.fill_rect(
+        UiRect::new(
+            x(TARGET_LOW),
+            track.y,
+            x(TARGET_HIGH) - x(TARGET_LOW),
+            track.h,
+        ),
+        green,
+    );
+    let marker = x(fun.dopamine_level);
+    c.draw_circle(marker, track.y + 4.0, 6.0, Rgba::rgb(12, 16, 24));
+    c.draw_circle(marker, track.y + 4.0, 4.0, white);
+    let score = format!(
+        "{} {}   ·   {} {}",
+        lang.tr("Streak", "Серия"),
+        fun.streak,
+        lang.tr("Best", "Рекорд"),
+        fun.best_streak
+    );
+    c.draw_text_clipped(&score, (r.x + 10.0, r.y + 44.0), 11.5, true, white, track.w);
+    let btn = UiRect::new(track.x, r.y + 63.0, track.w, 28.0);
+    let label = if fun.cooling_down(Instant::now()) {
+        lang.tr("Recharging…", "Зарядка…")
+    } else if fun.in_target() {
+        lang.tr("Hit now!", "Жми сейчас!")
+    } else if fun.dopamine_level < TARGET_LOW {
+        lang.tr("Boost +22", "Поднять +22")
+    } else {
+        lang.tr("Wait for green", "Дождись зелёного")
+    };
+    c.fill_rounded_rect(
+        btn,
+        6.0,
+        if c.hovered(btn) {
+            neon
+        } else {
+            neon.with_alpha(215)
+        },
+    );
+    let text_w = c.measure(label, 11.5, true);
+    c.draw_text(
+        label,
+        btn.x + (btn.w - text_w) * 0.5,
+        btn.y + 7.0,
+        11.5,
+        true,
+        Rgba::rgb(6, 11, 18),
+    );
+    c.register_hit(btn, Action::ClaimDopamineHit);
     for sp in &fun.sparks {
         let alpha = ((sp.life / sp.max_life).clamp(0.0, 1.0) * 255.0) as u8;
         c.draw_circle(sp.x, sp.y, sp.radius, sp.color.with_alpha(alpha));
     }
-
-    if state.mini_hud {
-        return;
-    }
-
-    let bar_w = (w - SIDEBAR_W - 44.0).clamp(420.0, 660.0);
-    let bar_h = 42.0;
-    let bar_x = SIDEBAR_W + ((w - SIDEBAR_W) - bar_w) * 0.5;
-    let bar_y = h - bar_h - 8.0;
-    let rect = UiRect::new(bar_x, bar_y, bar_w, bar_h);
-
-    let in_pit = fun.dopamine_level < 15.0;
-    let neon = if in_pit {
-        Rgba::rgb(0xFF, 0x2E, 0x97)
-    } else if fun.dopamine_level >= 70.0 {
-        Rgba::rgb(0x00, 0xF5, 0xD4)
-    } else {
-        Rgba::rgb(0x38, 0xBD, 0xF8)
-    };
-
-    c.fill_rounded_rect(rect, 10.0, Rgba(12, 16, 24, 238));
-    c.stroke_rounded_rect(rect, 10.0, neon.with_alpha(205), 1.5);
-
-    let meter_lbl = format!(
-        "{}: {:.0}%  ·  {}: {}",
-        lang.tr("Dopamine", "Дофамин"),
-        fun.dopamine_level,
-        lang.tr("Hits", "Доз"),
-        fun.dopamine_hits,
-    );
-    c.draw_text(&meter_lbl, rect.x + 14.0, rect.y + 6.0, 11.5, true, neon);
-    c.draw_text_clipped(
-        fun.dopamine_mood_text(lang),
-        (rect.x + 14.0, rect.y + 22.0),
-        10.5,
-        false,
-        Rgba::rgb(0xCB, 0xD5, 0xE1),
-        rect.w - 200.0,
-    );
-
-    // Compact live bar
-    let prog_r = UiRect::new(rect.x + 196.0, rect.y + 10.0, (rect.w - 390.0).max(60.0), 6.0);
-    c.draw_progress_bar(prog_r, fun.dopamine_level, neon);
-
-    // Glowing "Claim Dopamine Hit" button
-    let btn = UiRect::new(rect.x + rect.w - 178.0, rect.y + 7.0, 166.0, 28.0);
-    let hov = c.hovered(btn);
-    c.fill_rounded_rect(btn, 8.0, if hov { neon } else { neon.with_alpha(220) });
-    let btn_txt = lang.tr("+ DOPAMINE HIT", "+ ДОЗА ДОФАМИНА");
-    let tw = c.measure(btn_txt, 11.5, true);
-    c.draw_text(
-        btn_txt,
-        btn.x + (btn.w - tw) * 0.5,
-        btn.y + 7.0,
-        11.5,
-        true,
-        Rgba::rgb(0x06, 0x0B, 0x12),
-    );
-    c.register_hit(btn, Action::ClaimDopamineHit);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_hits_reward_accuracy_and_ignore_repeat_input() {
+        let mut fun = FunModesState::default();
+        let start = fun.last_dopamine_tick;
+        let hit = start + Duration::from_secs(4);
+        fun.hit_at(hit, 0.0, 0.0);
+        assert_eq!(fun.streak, 1);
+        assert_eq!(fun.dopamine_level, 82.0);
+        fun.hit_at(hit + Duration::from_millis(100), 0.0, 0.0);
+        assert_eq!(fun.streak, 1);
+        assert_eq!(fun.sparks.len(), 32);
+        fun.hit_at(hit + Duration::from_secs(5), 0.0, 0.0);
+        assert_eq!(fun.streak, 2);
+        assert!(fun.dopamine_level <= 100.0);
+        fun.advance(hit + Duration::from_secs(30));
+        assert_eq!(fun.dopamine_level, 0.0);
+        assert_eq!(fun.streak, 0);
+        assert_eq!(fun.best_streak, 2);
+        assert!(!fun.is_dopamine_animating(true));
+        fun.on_dopamine_toggled(false);
+        assert!(fun.last_hit.is_none());
+    }
+
+    #[test]
+    fn repeated_surprises_restore_preferences_without_touching_safety() {
+        let mut cfg = AppConfig {
+            lang: Lang::Ru,
+            safe_mode: true,
+            alerts_enabled: false,
+            group_processes: true,
+            win_w: 1050,
+            win_h: 690,
+            dementia_mode: true,
+            ..Default::default()
+        };
+        let mut fun = FunModesState::from_config(&cfg);
+        fun.rng = 12345;
+        cfg.lang = Lang::En; // an active amnesia episode
+        let before = cfg.to_json();
+        for _ in 0..50 {
+            let old_theme = cfg.theme.clone();
+            fun.surprise(&mut cfg);
+            assert_ne!(old_theme, cfg.theme);
+            assert!(fun.can_undo_surprise());
+            assert!(POLL_PRESETS.contains(&cfg.poll_ms));
+            assert!(cfg.safe_mode);
+            assert!(!cfg.alerts_enabled);
+            assert_eq!((cfg.win_w, cfg.win_h), (1050, 690));
+        }
+        fun.undo_surprise(&mut cfg);
+        assert!(!fun.can_undo_surprise());
+        assert_eq!(cfg.to_json(), before);
+        cfg.dementia_mode = false;
+        fun.on_dementia_toggled(&mut cfg);
+        assert_eq!(cfg.lang, Lang::Ru);
+    }
 
     #[test]
     fn dementia_preserves_safety_and_settings_page() {
@@ -550,7 +678,11 @@ mod tests {
             assert!(cfg.safe_mode, "dementia must never unlock safe_mode");
             assert!(cfg.dementia_mode, "dementia must not disable itself");
             assert!(cfg.dopamine_pit, "dementia must not reset dopamine_pit");
-            assert_eq!(page, Page::Settings, "dementia must never yank user off Settings");
+            assert_eq!(
+                page,
+                Page::Settings,
+                "dementia must never yank user off Settings"
+            );
         }
 
         // Turning Dementia OFF restores user's original settings cleanly
@@ -566,15 +698,18 @@ mod tests {
             dopamine_level: 0.0,
             ..Default::default()
         };
-        let msg = fun.claim_dopamine_hit(100.0, 100.0, Lang::Ru);
-        assert!(!msg.is_empty());
-        assert!(fun.dopamine_level > 40.0);
+        fun.claim_dopamine_hit(100.0, 100.0);
+        assert_eq!(fun.dopamine_level, 22.0);
         assert!(!fun.sparks.is_empty());
 
         // Verify postprocess drains bright red pixel near gray at 0% dopamine
         let mut px = [0u8, 0u8, 240u8, 255u8]; // BGRA pure red
         apply_dopamine_postprocess(&mut px, 1, 1, 0.0);
         let spread = px[2].abs_diff(px[0]);
-        assert!(spread < 25, "expected near-monochrome at 0% dopamine, got {:?}", px);
+        assert!(
+            spread < 25,
+            "expected near-monochrome at 0% dopamine, got {:?}",
+            px
+        );
     }
 }

@@ -1,9 +1,11 @@
-//! Top-level GUI page router dispatching all 12 screens + floating overlays.
+//! Top-level GUI page router dispatching all screens + floating overlays.
 
 mod gaming;
 mod hardware;
+mod monitor;
 mod overview;
 mod processes;
+pub(crate) mod robux;
 mod tools;
 mod tuning;
 
@@ -33,11 +35,13 @@ pub fn render_app(c: &mut UiCanvas<'_>, state: &mut AppUiState, ctx: &RenderCtx<
 
     match state.page {
         Page::Overview => overview::render(c, content, state, ctx),
+        Page::Monitor => monitor::render(c, content, state, ctx),
         Page::Cpu => hardware::render_cpu(c, content, ctx),
         Page::Gpu => hardware::render_gpu(c, content, ctx),
         Page::Memory => hardware::render_memory(c, content, ctx),
         Page::Storage => hardware::render_storage(c, content, ctx),
         Page::Processes => processes::render(c, content, state, ctx),
+        Page::Robux => robux::render(c, content, &state.robux, ctx),
         Page::Gaming => gaming::render(c, content, state, ctx),
         Page::Performance => tuning::render_performance(c, content, ctx),
         Page::System => tuning::render_system(c, content, state, ctx),

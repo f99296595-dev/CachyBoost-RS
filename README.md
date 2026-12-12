@@ -26,7 +26,7 @@
 
 ---
 
-## Features (12 Pages + Floating Mini-HUD + TUI)
+## Features (14 Pages + Floating Mini-HUD + TUI)
 
 1. **Overview**: clickable KPI cards (`CPU`, `GPU`, `RAM`, `Storage`), 240° arc gauges, Wi-Fi / VPN / Battery / Fan info, `1m` / `3m` / `5m` chart window switcher, and `CPU · GPU · RAM` / `Net · Disk · Temp` chart groups.
 2. **CPU**: per-thread load & live MHz grid, L1/L2/L3 caches, governor/power plan, Boost state, power (Linux RAPL / APU PPT), `sched_ext` / NT scheduler, and history charts.
@@ -42,7 +42,30 @@
 10. **Benchmarks**: native Rust CPU 1T, CPU MT, Memory Stream, and private-cache Storage I/O benchmarks + 1-click **Run All Suite** & clipboard copy.
 11. **Diagnostics**: real-time health audit, live `hwmon` / Windows system sensors panel, Spec Card copy, and `.txt` report export.
 12. **Settings (`Appearance & Design`)**: 8 visual theme swatches, `Classic` / `Liquid Glass` / `Flat Minimal`, `Rounded` / `Sharp`, `Standard` / `Compact` density, `RU`/`EN`, `°C`/`°F`, poll rate, alerts, 1-click **KDE App Menu / Windows Start Menu** shortcut installer, and optional toggleable **Chaos & Fun Modes** (*Dementia Mode* & *Dopamine Pit*).
+13. **Live monitor** (`Ctrl+M` or `--monitor`) shows CPU and GPU load, RAM usage, CPU and GPU temperatures, disk reads and writes, and network download and upload on one timeline.
+14. **Robux prices** compares one-time web packages of 500, 1,000 or 2,000 Robux in Canada, the US, the UK and Germany. Adjust your own USD price per 500 to compare the cost of the same quantity.
+
+### Live monitor
+
+Hover over a graph to compare all nine readings at the same instant. Press **Space** to freeze the graphs while alerts, CSV recording and the header continue updating. Press **Space** again to catch up with the live data. Leaving the page clears the frozen view.
+
+The 1, 3 and 5 minute windows use elapsed time, including when you change the refresh interval. The graph expands to fit the available history during startup. The interval buttons (250 ms, 500 ms, 1 s, 2 s) also update the global refresh setting. Missing sensor readings appear as gaps.
+
 - **Global `Ctrl+K` Command Palette**, **Live CSV Telemetry Recorder (`REC` / `Ctrl+R`)**, and **Floating Mini-HUD (`--hud` / `Ctrl+H`)**.
+
+### Fun modes
+
+In **Settings**, enable **Dopamine Pit**. When the marker enters the green zone (35–55%), press **Ctrl+D** or click the sidebar button. Each accurate hit increases your streak, restores more color and speeds up the next round. Missing the zone breaks the streak. After a hit there is a 650 ms cooldown. The best streak lasts for the session.
+
+**Surprise** randomizes the theme, surface, corners, density, language, temperature unit, refresh interval, chart window, process grouping and both fun modes. It always changes the theme. The result is saved. **Undo surprise** restores the settings from before the first shuffle in the current session. Safety mode, alerts, window size and OS controls are preserved.
+
+### Robux price sources
+
+The GUI checks for new prices every five hours by default, even on other tabs or in HUD mode. It checks at startup if a refresh is overdue or the cache is missing. No service runs after you close the app. Use **Auto** on the Robux page to turn the schedule off or **Refresh now** to check immediately. Downloads require system `curl` on Linux or `curl.exe` on Windows.
+
+The comparison uses [Roblox Den’s web pack table](https://robloxden.com/guides/most-expensive-roblox-items) for USD, CAD, GBP and EUR and the [ECB daily reference rates](https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml) for conversion to USD. These are third-party estimates by currency. The EUR price is an estimate for Germany. Checking the sources more often does not make them publish new prices or rates more often. Check the [currencies available to your account](https://en.help.roblox.com/hc/en-us/articles/203312600-What-currencies-does-Roblox-accept) and the checkout total including taxes and fees.
+
+Only a complete, validated update replaces the local cache. If either source fails, the comparison keeps the last successful data or uses the built-in estimates from 12 December 2026 with [ECB rates for 11 December 2026](https://www.ecb.europa.eu/stats/exchange/eurofxref/shared/pdf/2026/12/20261211.pdf). The calculator does not contact Roblox, change regions or initiate purchases.
 
 ---
 
@@ -71,7 +94,7 @@ Pushing a version tag (e.g. `git tag v0.3.0 && git push origin v0.3.0`) triggers
 # Required: Rust toolchain + a TrueType Sans font (already present on CachyOS KDE)
 sudo pacman -S --needed rust ttf-opensans
 
-git clone https://github.com/<your-username>/CachyBoost-RS.git
+git clone https://github.com/f99296595-dev/CachyBoost-RS.git
 cd CachyBoost-RS
 cargo build --release
 ./target/release/cachyboost-rs
@@ -82,7 +105,7 @@ cargo build --release
 Install [Rust (rustup)](https://rustup.rs/) with the MSVC toolchain (Visual Studio Build Tools), then in PowerShell:
 
 ```powershell
-git clone https://github.com/<your-username>/CachyBoost-RS.git
+git clone https://github.com/f99296595-dev/CachyBoost-RS.git
 cd CachyBoost-RS
 cargo build --release
 
@@ -99,8 +122,10 @@ cargo build --release
 | Command | Description |
 | :--- | :--- |
 | `cachyboost-rs` | Launch native HiDPI Retina GUI |
+| `cachyboost-rs --monitor` | Open the live monitor directly (screenshot index 12) |
 | `cachyboost-rs --hud` | Launch compact borderless Floating Mini-HUD |
 | `cachyboost-rs --tui` | Launch ultra-light interactive terminal UI |
+| `cachyboost-rs --update-robux` | Refresh the Robux price and exchange rate cache once and exit |
 | `cachyboost-rs --once` | Print single live telemetry snapshot & exit |
 | `cachyboost-rs --install-desktop` | Add KDE/XDG App Menu or Windows Start Menu shortcut |
 | `cachyboost-rs --uninstall-desktop` | Remove desktop / Start Menu shortcut |
@@ -111,12 +136,13 @@ cargo build --release
 | Shortcut | Action |
 | :--- | :--- |
 | `Ctrl+K` | Open Command Palette |
+| `Ctrl+M` | Open Live monitor |
 | `Ctrl+H` | Toggle Floating Mini-HUD |
 | `Ctrl+R` | Start / Stop CSV Telemetry Recording |
 | `Ctrl+T` | Cycle Color Theme |
 | `Ctrl+G` | Cycle Surface Style (`Classic` / `Liquid Glass` / `Flat Minimal`) |
-| `Ctrl+D` | Claim Dopamine Hit (when *Dopamine Pit* mode is enabled) |
-| `Space` | Pause / Resume Processes list |
+| `Ctrl+D` | Time a hit in the green zone while *Dopamine Pit* is enabled |
+| `Space` | Pause or resume the live monitor graphs or the Processes list |
 | `F5` | Force refresh system integrations, Steam library & processes |
 | `1`–`9`, `0` | Jump directly between tabs |
 

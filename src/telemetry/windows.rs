@@ -68,7 +68,6 @@ use super::models::{
     PartitionInfo, PowerSnapshot, StorageSnapshot, SystemSnapshot, TelemetryFrame,
 };
 use super::nvml::NvmlClient;
-use super::push_history;
 
 const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_FIXED: u32 = 3;
@@ -786,9 +785,7 @@ impl TelemetryEngine {
         };
         let self_rss_mib = read_self_rss_mib();
 
-        push_history(history, &cpu, &gpu, &mem, &storage, &net);
-
-        TelemetryFrame {
+        let frame = TelemetryFrame {
             cpu,
             gpu,
             mem,
@@ -797,7 +794,9 @@ impl TelemetryEngine {
             power,
             system,
             self_rss_mib,
-        }
+        };
+        history.push(now, &frame);
+        frame
     }
 
     fn sample_cpu_loads(&mut self) -> (f32, Vec<f32>) {

@@ -279,7 +279,7 @@ pub fn run_tui(mut cfg: AppConfig) {
     let mut procs = proc_scanner.scan();
     let mut tab = TuiTab::Overview;
     let mut last_tick = Instant::now();
-    let poll = Duration::from_millis(cfg.poll_ms.clamp(250, 5000));
+    let poll = cfg.poll_interval();
 
     let mut out_buf = String::with_capacity(8192);
 

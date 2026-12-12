@@ -4,6 +4,7 @@
 pub(crate) mod actions;
 mod backdrop;
 pub(crate) mod canvas;
+mod charts;
 pub(crate) mod chrome;
 mod dispatch;
 mod fonts;
@@ -33,12 +34,13 @@ use winit::window::{Window, WindowId, WindowLevel};
 
 use crate::config::{AppConfig, SurfaceStyle};
 use crate::desktop::build_window_icon;
-use crate::fun_modes::{apply_dopamine_postprocess, render_dopamine_overlay};
+use crate::fun_modes::{apply_dopamine_postprocess, render_dopamine_overlay, FunModesState};
 use crate::gaming::{probe_gaming_ecosystem, GamingEcosystem};
 use crate::integrations::{probe_integrations, SystemIntegrations};
 use crate::processes::{ProcEntry, ProcessScanner};
 use crate::recorder::{inspect_proc_detail, read_hwmon_sensors, AlertMonitor, TelemetryRecorder};
 use crate::ring_buffer::HistoryStore;
+use crate::robux;
 use crate::system_tools::{inspect_startup, SystemTopic};
 use crate::telemetry::{TelemetryEngine, TelemetryFrame};
 use crate::theme::get_palette;
@@ -53,7 +55,7 @@ use self::state::{AppUiState, Page, ProcContextMenu, RenderCtx};
 pub fn render_screenshot(
     out_path: &Path,
     mut cfg: AppConfig,
-    page_idx: usize,
+    page: Page,
     theme_override: Option<&str>,
     surface_override: Option<&str>,
     scale: f32,
@@ -68,24 +70,39 @@ pub fn render_screenshot(
 
     let mut engine = TelemetryEngine::new();
     let mut history = HistoryStore::default();
-    let mut proc_scanner = ProcessScanner::new();
+    let mut proc_scanner = (page == Page::Processes && !mini_hud).then(ProcessScanner::new);
 
     let mut frame = engine.collect(&mut history);
-    let _ = proc_scanner.scan();
+    if let Some(scanner) = &mut proc_scanner {
+        let _ = scanner.scan();
+    }
     for _ in 0..8 {
         thread::sleep(Duration::from_millis(55));
         frame = engine.collect(&mut history);
     }
-    let procs = proc_scanner.scan();
-    let integ = probe_integrations();
-    let gaming = probe_gaming_ecosystem();
+    let procs = proc_scanner
+        .map(|mut scanner| scanner.scan())
+        .unwrap_or_default();
+    let integ = if !mini_hud && matches!(page, Page::Performance | Page::Gpu) {
+        probe_integrations()
+    } else {
+        SystemIntegrations::default()
+    };
+    let gaming = if !mini_hud && page == Page::Gaming {
+        probe_gaming_ecosystem()
+    } else {
+        GamingEcosystem::default()
+    };
 
-    let page = Page::from_index(page_idx);
     let mut state = AppUiState {
         page,
         mini_hud,
+        fun: FunModesState::from_config(&cfg),
         ..AppUiState::default()
     };
+    if page == Page::Robux {
+        state.robux.feed.load();
+    }
     if page == Page::System {
         state.sys_output = inspect_startup(cfg.lang);
     }
@@ -107,7 +124,7 @@ pub fn render_screenshot(
     let mut fonts = FontAtlas::load_system();
     let mut backdrop = GlassBackdrop::default();
     let mut hitboxes = Vec::with_capacity(160);
-    let mut chart_rects = Vec::with_capacity(8);
+    let mut chart_rects = Vec::with_capacity(9);
 
     let palette = get_palette(&cfg.theme);
     {
@@ -136,7 +153,7 @@ pub fn render_screenshot(
         render_app(&mut canvas, &mut state, &ctx);
     }
 
-    if cfg.dopamine_pit {
+    if cfg.dopamine_pit && !mini_hud {
         apply_dopamine_postprocess(pixmap.data_mut(), w, h, state.fun.dopamine_level);
         let mut over = UiCanvas {
             pixmap: pixmap.as_mut(),
@@ -200,16 +217,19 @@ pub(super) struct GuiApp {
 }
 
 impl GuiApp {
-    fn new(cfg: AppConfig, start_hud: bool) -> Self {
+    fn new(cfg: AppConfig, page: Page, start_hud: bool) -> Self {
         let mut engine = TelemetryEngine::new();
         let mut history = HistoryStore::default();
         let frame = engine.collect(&mut history);
         let (tx, rx) = mpsc::channel();
         let fonts = FontAtlas::load_system();
-        let state = AppUiState {
+        let mut state = AppUiState {
+            page,
             mini_hud: start_hud,
+            fun: FunModesState::from_config(&cfg),
             ..AppUiState::default()
         };
+        state.robux.feed.load();
         Self {
             cfg,
             state,
@@ -231,7 +251,7 @@ impl GuiApp {
             fonts,
             backdrop: GlassBackdrop::default(),
             hitboxes: Vec::with_capacity(200),
-            chart_rects: Vec::with_capacity(8),
+            chart_rects: Vec::with_capacity(9),
             last_hovered_hit: None,
             was_in_chart: false,
             last_hover_redraw: Instant::now(),
@@ -327,6 +347,17 @@ impl GuiApp {
         });
     }
 
+    fn refresh_robux(&mut self) {
+        if self.state.robux.feed.busy {
+            return;
+        }
+        self.state.robux.feed.busy = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(WorkerMsg::Robux(robux::refresh()));
+        });
+    }
+
     pub(super) fn spawn_probe_gaming(&mut self) {
         self.gaming_loaded = true;
         self.gaming_gen += 1;
@@ -364,6 +395,7 @@ impl GuiApp {
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
             match msg {
+                WorkerMsg::Robux(result) => self.state.robux.feed.finish(result, robux::now_secs()),
                 WorkerMsg::Integrations(gen, info) if gen == self.integ_gen => self.integ = info,
                 WorkerMsg::Gaming(gen, eco) if gen == self.gaming_gen => self.gaming = eco,
                 WorkerMsg::SysOutput(gen, txt) if gen == self.sys_gen => {
@@ -462,7 +494,7 @@ impl GuiApp {
             render_app(&mut canvas, &mut self.state, &ctx);
         }
 
-        if self.cfg.dopamine_pit {
+        if self.cfg.dopamine_pit && !self.state.mini_hud {
             apply_dopamine_postprocess(buf_bytes, pw, ph, self.state.fun.dopamine_level);
             if let Some(pm_over) = PixmapMut::from_bytes(buf_bytes, pw, ph) {
                 let mut over = UiCanvas {
@@ -714,6 +746,10 @@ impl ApplicationHandler for GuiApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let mut need_redraw = self.poll_workers();
+        if self.cfg.robux_auto && self.state.robux.feed.due(robux::now_secs()) {
+            self.refresh_robux();
+            need_redraw |= self.state.page == Page::Robux;
+        }
         if let Some((msg, chrome_changed)) = self.state.fun.tick_dementia(
             &mut self.cfg,
             &mut self.state.page,
@@ -728,16 +764,16 @@ impl ApplicationHandler for GuiApp {
             let _ = chrome_changed;
             need_redraw = true;
         }
-        if self.state.fun.tick_dopamine(self.cfg.dopamine_pit) {
+        if self.state.fun.tick_dopamine(self.cfg.dopamine_pit) && !self.state.mini_hud {
             need_redraw = true;
         }
-        let poll = Duration::from_millis(self.cfg.poll_ms.clamp(250, 5000));
+        let poll = self.cfg.poll_interval();
         if self.last_tick.elapsed() >= poll {
             self.last_tick = Instant::now();
             self.frame = self.engine.collect(&mut self.history);
             if let Some(ref mut rec) = self.recorder {
                 rec.push(&self.frame);
-                self.state.recording_samples = Some(rec.samples);
+                self.state.recording_secs = Some(rec.elapsed_secs());
             }
             self.alerts.check(
                 &self.frame,
@@ -758,19 +794,22 @@ impl ApplicationHandler for GuiApp {
             self.request_redraw();
         }
         let next = self.last_tick + poll;
-        let wake = if self.state.fun.is_dopamine_animating(self.cfg.dopamine_pit) && !self.occluded {
+        let wake = if self.state.fun.is_dopamine_animating(self.cfg.dopamine_pit)
+            && !self.occluded
+            && !self.state.mini_hud
+        {
             Instant::now() + Duration::from_millis(33)
         } else if self.state.bench_running.is_some() || self.state.sys_busy {
             Instant::now() + Duration::from_millis(120)
         } else {
             next
         };
-        event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wake.min(next)));
     }
 }
 
-pub fn run_gui(cfg: AppConfig, start_hud: bool) {
+pub fn run_gui(cfg: AppConfig, page: Page, start_hud: bool) {
     let event_loop = EventLoop::new().expect("Failed to create Wayland/X11 event loop");
-    let mut app = GuiApp::new(cfg, start_hud);
+    let mut app = GuiApp::new(cfg, page, start_hud);
     event_loop.run_app(&mut app).expect("Event loop error");
 }

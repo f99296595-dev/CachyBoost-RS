@@ -19,6 +19,7 @@ use std::path::PathBuf;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use crate::ring_buffer::HistoryStore;
 #[cfg(unix)]
 use crate::sysfs::{
@@ -33,9 +34,6 @@ use self::collectors::{
 use self::discovery::{
     detect_distro, discover_caches, discover_disks, discover_fans, discover_power_supply,
     discover_primary_gpu, discover_zram, parse_cpuinfo, resolve_apu_ppt, resolve_cpu_temp,
-};
-use self::models::{
-    CpuSnapshot, GpuSnapshot, MemorySnapshot, NetworkSnapshot, StorageSnapshot,
 };
 #[cfg(unix)]
 use self::models::PowerSnapshot;
@@ -200,9 +198,7 @@ impl TelemetryEngine {
         );
         let self_rss_mib = self.read_self_rss_mib();
 
-        push_history(history, &cpu, &gpu, &mem, &storage, &net);
-
-        TelemetryFrame {
+        let frame = TelemetryFrame {
             cpu,
             gpu,
             mem,
@@ -211,7 +207,9 @@ impl TelemetryEngine {
             power,
             system,
             self_rss_mib,
-        }
+        };
+        history.push(now, &frame);
+        frame
     }
 
     fn read_self_rss_mib(&mut self) -> f32 {
@@ -227,30 +225,4 @@ impl TelemetryEngine {
             .map(|pages| pages.saturating_mul(self.mem.page_size) as f32 / (1024.0 * 1024.0))
             .unwrap_or(0.0)
     }
-}
-
-pub(super) fn push_history(
-    history: &mut HistoryStore,
-    cpu: &CpuSnapshot,
-    gpu: &GpuSnapshot,
-    mem: &MemorySnapshot,
-    storage: &StorageSnapshot,
-    net: &NetworkSnapshot,
-) {
-    const INV_MIB: f64 = 1.0 / (1024.0 * 1024.0);
-    history.cpu_load.push(cpu.total_load);
-    history.cpu_temp.push(cpu.temp_c.unwrap_or(f32::NAN));
-    history.gpu_load.push(gpu.load_pct.unwrap_or(f32::NAN));
-    history.gpu_temp.push(gpu.temp_c.unwrap_or(f32::NAN));
-    let vram_pct = match (gpu.vram_used, gpu.vram_total) {
-        (Some(u), Some(t)) if t > 0 => (u as f64 / t as f64 * 100.0) as f32,
-        _ => f32::NAN,
-    };
-    history.gpu_vram.push(vram_pct);
-    history.ram_pct.push(mem.percent_used);
-    history.swap_pct.push(mem.swap_pct);
-    history.disk_read_mbps.push((storage.total_read_bps * INV_MIB) as f32);
-    history.disk_write_mbps.push((storage.total_write_bps * INV_MIB) as f32);
-    history.net_rx_mbps.push((net.rx_bps * INV_MIB) as f32);
-    history.net_tx_mbps.push((net.tx_bps * INV_MIB) as f32);
 }

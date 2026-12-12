@@ -50,11 +50,16 @@ pub fn render_sidebar(c: &mut UiCanvas<'_>, state: &AppUiState, ctx: &RenderCtx<
 
     let lang = ctx.lang();
     let mut y = 60.0;
-    let item_h = ((h - 165.0) / Page::ALL.len() as f32).clamp(27.0, 34.0);
     let gap = 3.0;
+    let reserved = if ctx.cfg.dopamine_pit {
+        crate::fun_modes::PIT_HEIGHT + 8.0
+    } else {
+        0.0
+    };
+    let item_h = ((h - 150.0 - reserved) / Page::ALL.len() as f32 - gap).clamp(23.0, 34.0);
     let rad = c.btn_radius();
 
-    for page in Page::ALL {
+    for page in Page::navigation() {
         let r = UiRect::new(12.0, y, SIDEBAR_W - 24.0, item_h);
         let active = state.page == page;
         let hov = c.hovered(r);
@@ -131,22 +136,6 @@ pub fn render_header(c: &mut UiCanvas<'_>, state: &AppUiState, ctx: &RenderCtx<'
     c.fill_rect(hr, bg);
     c.draw_line(SIDEBAR_W, HEADER_H - 0.5, c.width(), HEADER_H - 0.5, p.border, 1.0);
 
-    let (title, base_sub) = state.page.title_and_subtitle(ctx.lang());
-    let subtitle = if ctx.cfg.dementia_mode {
-        state.fun.dementia_confused_subtitle.unwrap_or(base_sub)
-    } else {
-        base_sub
-    };
-    c.draw_text(title, SIDEBAR_W + 20.0, 9.0, 17.0, true, p.text_primary);
-    c.draw_text_clipped(
-        subtitle,
-        (SIDEBAR_W + 20.0, 31.0),
-        11.5,
-        false,
-        p.text_muted,
-        (c.width() - SIDEBAR_W - 440.0).max(160.0),
-    );
-
     let pill_alpha = if c.is_glass() { 185 } else { 255 };
 
     // Ctrl+K Command Palette pill
@@ -192,11 +181,11 @@ pub fn render_header(c: &mut UiCanvas<'_>, state: &AppUiState, ctx: &RenderCtx<'
     c.register_hit(hud_r, Action::ToggleMiniHud);
 
     // CSV Recorder pill (Ctrl+R)
-    let rec_lbl = match state.recording_samples {
-        Some(n) => format!("{}s", n),
+    let rec_lbl = match state.recording_secs {
+        Some(n) => format!("{}:{:02}", n / 60, n % 60),
         None => "REC".into(),
     };
-    let rec_active = state.recording_samples.is_some();
+    let rec_active = state.recording_secs.is_some();
     let rec_w = (c.measure(&rec_lbl, 11.0, true) + 30.0).max(58.0);
     let rec_r = UiRect::new(hud_r.x - rec_w - 8.0, 13.0, rec_w, 28.0);
     let rec_hov = c.hovered(rec_r);
@@ -254,7 +243,10 @@ pub fn render_header(c: &mut UiCanvas<'_>, state: &AppUiState, ctx: &RenderCtx<'
         f.cpu.total_load,
         fmt_temp(f.cpu.temp_c, ctx.cfg.temp_unit),
     );
-    let s_gpu = format!("GPU {:.0}%", f.gpu.load_pct.unwrap_or(0.0));
+    let s_gpu = f
+        .gpu
+        .load_pct
+        .map_or_else(|| "GPU —".into(), |v| format!("GPU {v:.0}%"));
     let s_ram = format!("RAM {:.0}%", f.mem.percent_used);
     let s_pwr = f.cpu.power_w.map(|w| format!("{:.0}W", w)).unwrap_or_default();
     let sep = "  ·  ";
@@ -271,6 +263,33 @@ pub fn render_header(c: &mut UiCanvas<'_>, state: &AppUiState, ctx: &RenderCtx<'
     let total_w = w_cpu + w_sep + w_gpu + w_sep + w_ram + w_pwr + 24.0;
 
     let pill = UiRect::new(rec_r.x - total_w - 10.0, 13.0, total_w, 28.0);
+    // Reserve room for the actual telemetry width, including long temperatures and REC.
+    let (title, base_sub) = state.page.title_and_subtitle(ctx.lang());
+    let text_w = pill.x - SIDEBAR_W - 30.0;
+    let subtitle = if ctx.cfg.dementia_mode {
+        state.fun.dementia_confused_subtitle.unwrap_or(base_sub)
+    } else if state.page == Page::Monitor && c.measure(base_sub, 11.5, false) > text_w {
+        ctx.tr("Space to pause", "Пробел для паузы")
+    } else {
+        base_sub
+    };
+    c.draw_text_clipped(
+        title,
+        (SIDEBAR_W + 20.0, 9.0),
+        17.0,
+        true,
+        p.text_primary,
+        text_w,
+    );
+    c.draw_text_clipped(
+        subtitle,
+        (SIDEBAR_W + 20.0, 31.0),
+        11.5,
+        false,
+        p.text_muted,
+        text_w,
+    );
+
     let alert_border = if f.cpu.temp_c.unwrap_or(0.0) >= 90.0 || f.mem.percent_used >= 90.0 {
         p.status_crit
     } else if f.cpu.temp_c.unwrap_or(0.0) >= 80.0 || f.mem.percent_used >= 80.0 {
@@ -341,7 +360,7 @@ pub fn render_mini_hud(c: &mut UiCanvas<'_>, ctx: &RenderCtx<'_>) {
         UiRect::new(c1x, card.y + 70.0, 112.0, 20.0),
         &ctx.history.cpu_load,
         45,
-        Some(100.0),
+        100.0,
         cpu_col,
     );
 

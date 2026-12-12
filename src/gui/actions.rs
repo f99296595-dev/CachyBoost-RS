@@ -36,6 +36,10 @@ pub enum Action {
     LaunchLact,
     RefreshIntegrations,
     // Gaming Hub
+    RobuxPack(super::pages::robux::Pack),
+    AdjustRobuxPrice(i32),
+    RefreshRobux,
+    ToggleRobuxAuto,
     ToggleGamingGamemode,
     ToggleGamingMangohud,
     ToggleGamingWayland,
@@ -62,12 +66,15 @@ pub enum Action {
     SelectChartWindow(ChartWindow),
     OverviewChartGroup(OverviewChartGroup),
     TogglePauseProcs,
+    TogglePauseMonitor,
     ToggleDesktopEntry,
     ToggleRecording,
     ToggleAlerts,
     CycleTheme,
     CycleSurface,
     // Chaos / Fun Modes
+    Surprise,
+    UndoSurprise,
     ToggleDementiaMode,
     ToggleDopaminePit,
     ClaimDopamineHit,
@@ -78,6 +85,7 @@ pub enum Action {
 }
 
 pub enum WorkerMsg {
+    Robux(Result<crate::robux::Snapshot, crate::robux::Failure>),
     Integrations(u64, SystemIntegrations),
     Gaming(u64, GamingEcosystem),
     SysOutput(u64, String),

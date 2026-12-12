@@ -150,6 +150,13 @@ impl GuiApp {
                 self.set_toast(self.cfg.tr("Refreshing status...", "Обновление статуса...").into());
             }
             // Gaming Hub
+            Action::RefreshRobux => self.refresh_robux(),
+            Action::ToggleRobuxAuto => {
+                self.cfg.robux_auto = !self.cfg.robux_auto;
+                self.cfg.save();
+            }
+            Action::RobuxPack(pack) => self.state.robux.pack = pack,
+            Action::AdjustRobuxPrice(delta) => self.state.robux.adjust(delta),
             Action::ToggleGamingGamemode => self.state.gaming_gamemode = !self.state.gaming_gamemode,
             Action::ToggleGamingMangohud => self.state.gaming_mangohud = !self.state.gaming_mangohud,
             Action::ToggleGamingWayland => self.state.gaming_wayland = !self.state.gaming_wayland,
@@ -230,6 +237,13 @@ impl GuiApp {
                 self.cfg.chart_window = win;
                 self.cfg.save();
             }
+            Action::TogglePauseMonitor => {
+                self.state.paused_monitor = self
+                    .state
+                    .paused_monitor
+                    .is_none()
+                    .then(|| self.history.clone());
+            }
             Action::TogglePauseProcs => self.state.proc_paused = !self.state.proc_paused,
             Action::ToggleMiniHud => self.toggle_mini_hud(),
             Action::MiniHudJump(target) => {
@@ -258,6 +272,22 @@ impl GuiApp {
                 self.cfg.save();
                 self.set_toast(format!("Surface: {}", next.label()));
             }
+            Action::Surprise | Action::UndoSurprise => {
+                if action == Action::Surprise {
+                    self.state.fun.surprise(&mut self.cfg);
+                } else {
+                    self.state.fun.undo_surprise(&mut self.cfg);
+                }
+                self.state.proc_scroll = 0;
+                self.state.selected_pid = None;
+                self.state.selected_proc_detail = None;
+                self.navigate_to(Page::Settings);
+                self.cfg.save();
+                #[cfg(windows)]
+                self.sync_win32_window_theme();
+                self.state.status_toast = None;
+                self.toast_until = None;
+            }
             Action::ToggleDementiaMode => {
                 self.cfg.dementia_mode = !self.cfg.dementia_mode;
                 self.state.fun.on_dementia_toggled(&mut self.cfg);
@@ -283,8 +313,8 @@ impl GuiApp {
                 self.cfg.save();
                 let msg = if self.cfg.dopamine_pit {
                     self.cfg.tr(
-                        "Dopamine Pit ON: colors fading into the void...",
-                        "Дофаминовая яма ВКЛ: краски утекают в серую пустоту...",
+                        "Press Ctrl+D when the marker reaches green (35–55%).",
+                        "Жми Ctrl+D, когда метка в зелёной зоне (35–55%).",
                     )
                 } else {
                     self.cfg.tr(
@@ -295,15 +325,14 @@ impl GuiApp {
                 self.set_toast(msg.into());
             }
             Action::ClaimDopamineHit => {
-                if !self.cfg.dopamine_pit {
-                    self.cfg.dopamine_pit = true;
-                    self.state.fun.on_dopamine_toggled(true);
-                    self.cfg.save();
+                if self.cfg.dopamine_pit && !self.state.mini_hud {
+                    let center = self.hitboxes.iter().find_map(|(r, a)| {
+                        (*a == Action::ClaimDopamineHit)
+                            .then_some((r.x + r.w * 0.5, r.y + r.h * 0.5))
+                    });
+                    let (x, y) = center.unwrap_or((110.0, self.cfg.win_h as f32 - 110.0));
+                    self.state.fun.claim_dopamine_hit(x, y);
                 }
-                let ox = if self.mouse_x > 0.0 { self.mouse_x } else { 640.0 };
-                let oy = if self.mouse_y > 0.0 { self.mouse_y } else { 700.0 };
-                let msg = self.state.fun.claim_dopamine_hit(ox, oy, self.cfg.lang);
-                self.set_toast(msg);
             }
             Action::ToggleDesktopEntry => {
                 let res = if self.state.desktop_installed {
@@ -349,6 +378,9 @@ impl GuiApp {
     }
 
     fn navigate_to(&mut self, page: Page) {
+        if page != Page::Monitor {
+            self.state.paused_monitor = None;
+        }
         self.state.page = page;
         match page {
             Page::Processes if self.procs.is_empty() => {
@@ -494,14 +526,19 @@ impl GuiApp {
     fn toggle_recording(&mut self) {
         if let Some(rec) = self.recorder.take() {
             let (path, samples) = rec.stop();
-            self.state.recording_samples = None;
-            self.set_toast(format!("CSV saved ({}s): {}", samples, path.display()));
+            self.state.recording_secs = None;
+            self.set_toast(format!(
+                "CSV · {} {} · {}",
+                self.cfg.tr("Samples", "Замеров"),
+                samples,
+                path.display(),
+            ));
             return;
         }
         match TelemetryRecorder::start_new() {
             Ok(mut rec) => {
                 rec.push(&self.frame);
-                self.state.recording_samples = Some(rec.samples);
+                self.state.recording_secs = Some(rec.elapsed_secs());
                 self.recorder = Some(rec);
                 self.set_toast(
                     self.cfg
@@ -520,7 +557,9 @@ impl GuiApp {
     }
 
     pub(super) fn handle_keyboard(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
-        if self.modifiers.state().control_key() && self.handle_ctrl_shortcut(&event.logical_key) {
+        if self.modifiers.state().control_key()
+            && (event.repeat || self.handle_ctrl_shortcut(&event.logical_key))
+        {
             return;
         }
 
@@ -546,6 +585,11 @@ impl GuiApp {
                 } else {
                     event_loop.exit();
                 }
+            }
+            Key::Named(NamedKey::Space)
+                if self.state.page == Page::Monitor && !self.state.mini_hud && !event.repeat =>
+            {
+                self.handle_action(Action::TogglePauseMonitor);
             }
             Key::Named(NamedKey::Space) if self.state.page == Page::Processes => {
                 self.handle_action(Action::TogglePauseProcs);
@@ -593,6 +637,12 @@ impl GuiApp {
                 self.handle_action(act);
                 self.request_redraw();
             }
+            return true;
+        }
+        if s.eq_ignore_ascii_case("m") || s == "ь" {
+            self.close_palette();
+            self.handle_action(Action::MiniHudJump(Page::Monitor));
+            self.request_redraw();
             return true;
         }
         if s.eq_ignore_ascii_case("h") || s == "р" {
@@ -673,5 +723,31 @@ impl GuiApp {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+
+    #[test]
+    fn monitor_pause_leaves_collection_running() {
+        let mut app = GuiApp::new(AppConfig::default(), Page::Overview, false);
+        assert!(app.handle_ctrl_shortcut(&Key::Character("ь".into())));
+        assert_eq!(app.state.page, Page::Monitor);
+        app.handle_action(Action::TogglePauseMonitor);
+        let before = app.history.cpu_load.len();
+        app.frame = app.engine.collect(&mut app.history);
+        assert_eq!(app.history.cpu_load.len(), before + 1);
+        assert_eq!(
+            app.state.paused_monitor.as_ref().unwrap().cpu_load.len(),
+            before
+        );
+        app.handle_action(Action::TogglePauseMonitor);
+        assert!(app.state.paused_monitor.is_none());
+        app.handle_action(Action::TogglePauseMonitor);
+        app.handle_action(Action::Nav(Page::Overview));
+        assert!(app.state.paused_monitor.is_none());
     }
 }

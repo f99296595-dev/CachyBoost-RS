@@ -6,7 +6,7 @@ use tiny_skia::{
     PixmapMut, Point, Rect as SkRect, SpreadMode, Stroke, Transform,
 };
 
-use crate::config::{ChartWindow, CornerStyle, SurfaceStyle, TempUnit};
+use crate::config::{CornerStyle, SurfaceStyle};
 use crate::ring_buffer::RingChannel;
 use crate::theme::{Rgba, ThemePalette};
 
@@ -87,17 +87,6 @@ pub struct GaugeSpec<'a> {
     pub title: &'a str,
     pub subtitle: &'a str,
     pub accent: Rgba,
-}
-
-pub struct ChartSpec<'a> {
-    pub title: &'a str,
-    pub unit: &'a str,
-    pub channel: &'a RingChannel,
-    pub window: ChartWindow,
-    pub fixed_max: Option<f32>,
-    pub accent: Rgba,
-    /// When set, Celsius samples from `channel` are displayed in the selected temperature unit.
-    pub temp_unit: Option<TempUnit>,
 }
 
 pub struct UiCanvas<'a> {
@@ -282,7 +271,7 @@ impl<'a> UiCanvas<'a> {
         r: UiRect,
         channel: &RingChannel,
         window: usize,
-        fixed_max: Option<f32>,
+        ymax: f32,
         accent: Rgba,
     ) {
         let n = channel.len();
@@ -291,7 +280,6 @@ impl<'a> UiCanvas<'a> {
             return;
         }
         let start = n - take;
-        let ymax = compute_ymax(channel, start, n, fixed_max, None);
 
         let mut line_pb = PathBuilder::new();
         let mut area_pb = PathBuilder::new();
@@ -539,107 +527,7 @@ impl<'a> UiCanvas<'a> {
         self.pixmap.stroke_path(&path, &paint, &stroke, tx, None);
     }
 
-    /// Live Retina gradient area chart with configurable time window, gridlines, stats & crosshair.
-    pub fn draw_area_chart(&mut self, r: UiRect, spec: ChartSpec<'_>) {
-        let p = self.palette;
-        self.draw_card(r, false);
-        self.draw_text(spec.title, r.x + 14.0, r.y + 11.0, 13.0, true, p.text_primary);
-
-        let unit = spec.temp_unit.map(TempUnit::suffix).unwrap_or(spec.unit);
-        let convert = |v: f32| match spec.temp_unit {
-            Some(tu) => tu.convert(v),
-            None => v,
-        };
-
-        let n = spec.channel.len();
-        let latest = if n > 0 {
-            let v = spec.channel.get(n - 1);
-            if v.is_nan() { 0.0 } else { convert(v) }
-        } else {
-            0.0
-        };
-        let cur_txt = format!("{:.1}{}", latest, unit);
-        let cw = self.measure(&cur_txt, 13.0, true);
-        self.draw_text(&cur_txt, r.x + r.w - cw - 14.0, r.y + 11.0, 13.0, true, spec.accent);
-
-        let plot = UiRect::new(r.x + 14.0, r.y + 34.0, r.w - 28.0, (r.h - 60.0).max(24.0));
-        self.chart_rects.push(plot);
-
-        let grid_col = p.border.with_alpha(if p.is_dark { 80 } else { 120 });
-        for i in 0..=3 {
-            let gy = plot.y + plot.h * (i as f32 / 3.0);
-            self.draw_line(plot.x, gy, plot.x + plot.w, gy, grid_col, 1.0);
-        }
-
-        let window = spec.window.samples();
-        let take = n.min(window);
-        let start = n.saturating_sub(take);
-        let ymax = compute_ymax(spec.channel, start, n, spec.fixed_max, spec.temp_unit);
-
-        if take >= 2 {
-            let mut line_pb = PathBuilder::new();
-            let mut area_pb = PathBuilder::new();
-            let mut pts: Vec<(f32, f32, f32)> = Vec::with_capacity(take);
-            for idx in 0..take {
-                let raw = spec.channel.get(start + idx);
-                let val = if raw.is_nan() { 0.0 } else { convert(raw) };
-                let x = plot.x + plot.w * (idx as f32 / (take - 1) as f32);
-                let y = plot.y + plot.h * (1.0 - (val / ymax).clamp(0.0, 1.0));
-                pts.push((x, y, val));
-                if idx == 0 {
-                    line_pb.move_to(x, y);
-                    area_pb.move_to(x, plot.y + plot.h);
-                    area_pb.line_to(x, y);
-                } else {
-                    line_pb.line_to(x, y);
-                    area_pb.line_to(x, y);
-                }
-            }
-            if let Some(&(lx, _, _)) = pts.last() {
-                area_pb.line_to(lx, plot.y + plot.h);
-                area_pb.close();
-            }
-
-            self.fill_area_gradient(area_pb, plot.y, plot.y + plot.h, spec.accent, 96, 6);
-            self.stroke_chart_line(line_pb, spec.accent, 2.0);
-
-            if self.hovered(plot) {
-                let rel = ((self.mouse_x - plot.x) / plot.w).clamp(0.0, 1.0);
-                let i = (rel * (pts.len() - 1) as f32).round() as usize;
-                let (hx, hy, hv) = pts[i.min(pts.len() - 1)];
-                self.draw_line(hx, plot.y, hx, plot.y + plot.h, p.text_muted.with_alpha(150), 1.0);
-                self.draw_circle(hx, hy, 4.0, spec.accent);
-                self.draw_circle(hx, hy, 2.0, p.bg_card);
-
-                let tip = format!("{:.1}{}", hv, unit);
-                let tw = self.measure(&tip, 11.0, true) + 12.0;
-                let tx_pos = (hx + 8.0).min(plot.x + plot.w - tw);
-                let ty_pos = (hy - 22.0).max(plot.y);
-                let tip_r = UiRect::new(tx_pos, ty_pos, tw, 19.0);
-                self.fill_rounded_rect(tip_r, 4.0, p.bg_elevated.with_alpha(238));
-                self.stroke_rounded_rect(tip_r, 4.0, spec.accent, 1.0);
-                self.draw_text(&tip, tx_pos + 6.0, ty_pos + 3.5, 11.0, true, p.text_primary);
-            }
-        }
-
-        if let Some((mn, av, mx)) = spec.channel.stats(window) {
-            let foot = format!(
-                "Min {:.1}{}  ·  Avg {:.1}{}  ·  Max {:.1}{}",
-                convert(mn),
-                unit,
-                convert(av),
-                unit,
-                convert(mx),
-                unit,
-            );
-            self.draw_text(&foot, r.x + 14.0, r.y + r.h - 20.0, 10.5, false, p.text_muted);
-            let win_tag = spec.window.label();
-            let ww = self.measure(win_tag, 10.0, true);
-            self.draw_text(win_tag, r.x + r.w - ww - 14.0, r.y + r.h - 20.0, 10.0, true, p.text_muted);
-        }
-    }
-
-    fn fill_area_gradient(
+    pub(super) fn fill_area_gradient(
         &mut self,
         pb: PathBuilder,
         y0: f32,
@@ -671,7 +559,7 @@ impl<'a> UiCanvas<'a> {
         }
     }
 
-    fn stroke_chart_line(&mut self, pb: PathBuilder, accent: Rgba, width: f32) {
+    pub(super) fn stroke_chart_line(&mut self, pb: PathBuilder, accent: Rgba, width: f32) {
         let Some(path) = pb.finish() else { return };
         let mut paint = Paint {
             anti_alias: true,
@@ -794,35 +682,6 @@ impl<'a> UiCanvas<'a> {
             pen_x += adv;
         }
     }
-}
-
-fn compute_ymax(
-    channel: &RingChannel,
-    start: usize,
-    end: usize,
-    fixed_max: Option<f32>,
-    temp_unit: Option<TempUnit>,
-) -> f32 {
-    if let Some(m) = fixed_max {
-        return match temp_unit {
-            Some(tu) => tu.convert(m),
-            None => m,
-        };
-    }
-    let mut ymax = 10.0f32;
-    for i in start..end {
-        let raw = channel.get(i);
-        if !raw.is_nan() {
-            let v = match temp_unit {
-                Some(tu) => tu.convert(raw),
-                None => raw,
-            };
-            if v > ymax {
-                ymax = v;
-            }
-        }
-    }
-    (ymax * 1.15).max(1.0)
 }
 
 fn rounded_rect_path(r: UiRect, radius: f32) -> Option<Path> {

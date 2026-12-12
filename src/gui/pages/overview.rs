@@ -4,14 +4,15 @@ use crate::config::ChartWindow;
 use crate::sysfs::{fmt_bytes, fmt_duration_hm, fmt_freq, fmt_rate, fmt_temp, fmt_uptime};
 
 use crate::gui::actions::Action;
-use crate::gui::canvas::{ButtonStyle, ChartSpec, GaugeSpec, UiCanvas, UiRect};
+use crate::gui::canvas::{ButtonStyle, GaugeSpec, UiCanvas, UiRect};
+use crate::gui::charts::{Charts, Metric};
 use crate::gui::state::{AppUiState, OverviewChartGroup, Page, RenderCtx};
 
 pub fn render(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, ctx: &RenderCtx<'_>) {
     let p = c.palette;
     let cfg = ctx.cfg;
+    let charts = Charts::new(cfg, ctx.history);
     let f = ctx.frame;
-    let h = ctx.history;
     let lang = ctx.lang();
     let gap = if cfg.compact_density { 8.0 } else { 12.0 };
 
@@ -215,65 +216,12 @@ pub fn render(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, ctx: &Rend
     let r1 = UiRect::new(area.x + ch_w + gap, row3_y, ch_w, row3_h);
     let r2 = UiRect::new(area.x + (ch_w + gap) * 2.0, row3_y, ch_w, row3_h);
 
-    match state.overview_chart_group {
-        OverviewChartGroup::Core => {
-            c.draw_area_chart(r0, ChartSpec {
-                title: ctx.tr("CPU Load", "Загрузка CPU"),
-                unit: "%",
-                channel: &h.cpu_load,
-                window: cfg.chart_window,
-                fixed_max: Some(100.0),
-                accent: p.accent_primary,
-                temp_unit: None,
-            });
-            c.draw_area_chart(r1, ChartSpec {
-                title: ctx.tr("GPU Load", "Загрузка GPU"),
-                unit: "%",
-                channel: &h.gpu_load,
-                window: cfg.chart_window,
-                fixed_max: Some(100.0),
-                accent: p.accent_secondary,
-                temp_unit: None,
-            });
-            c.draw_area_chart(r2, ChartSpec {
-                title: ctx.tr("RAM Usage", "Использование RAM"),
-                unit: "%",
-                channel: &h.ram_pct,
-                window: cfg.chart_window,
-                fixed_max: Some(100.0),
-                accent: p.accent_secondary,
-                temp_unit: None,
-            });
-        }
-        OverviewChartGroup::IoAndThermals => {
-            c.draw_area_chart(r0, ChartSpec {
-                title: ctx.tr("Network RX (MiB/s)", "Сеть RX (MiB/s)"),
-                unit: " MiB/s",
-                channel: &h.net_rx_mbps,
-                window: cfg.chart_window,
-                fixed_max: None,
-                accent: p.accent_secondary,
-                temp_unit: None,
-            });
-            c.draw_area_chart(r1, ChartSpec {
-                title: ctx.tr("Disk Write (MiB/s)", "Диск Запись (MiB/s)"),
-                unit: " MiB/s",
-                channel: &h.disk_write_mbps,
-                window: cfg.chart_window,
-                fixed_max: None,
-                accent: p.accent_primary,
-                temp_unit: None,
-            });
-            c.draw_area_chart(r2, ChartSpec {
-                title: ctx.tr("CPU Temperature", "Температура CPU"),
-                unit: " °C",
-                channel: &h.cpu_temp,
-                window: cfg.chart_window,
-                fixed_max: Some(105.0),
-                accent: p.status_warn,
-                temp_unit: Some(cfg.temp_unit),
-            });
-        }
+    let metrics = match state.overview_chart_group {
+        OverviewChartGroup::Core => [Metric::Cpu, Metric::Gpu, Metric::Ram],
+        OverviewChartGroup::IoAndThermals => [Metric::Download, Metric::DiskWrite, Metric::CpuTemp],
+    };
+    for (rect, metric) in [r0, r1, r2].into_iter().zip(metrics) {
+        charts.draw(c, rect, metric);
     }
 }
 

@@ -24,7 +24,9 @@ CachyBoost-RS is designed for local desktop administration on **Linux** and **Wi
    - Config (`~/.config/cachyboost-rs/settings.json` on Linux, `%APPDATA%\cachyboost-rs\settings.json` on Windows), diagnostic reports, CSV telemetry logs, and storage benchmark files are written in user-private directories with `O_NOFOLLOW` / `create_new(true)` and atomic renames — never predictable paths in shared `/tmp`.
 
 5. **Zero Network Telemetry & Anti-Cheat Safety**
-   - CachyBoost-RS makes **zero** outbound network requests (package update checks only run on demand when clicked via `checkupdates`/`paru`/`yay`/`winget`).
+   - The GUI checks public Robux prices and exchange rates every five hours by default. To disable automatic requests, turn off **Auto** on the Robux page or set `"robux_auto": false` in `settings.json` before launch. The manual refresh button and `--update-robux` work independently of this setting.
+   - The system curl client makes HTTPS GET requests to fixed URLs on `robloxden.com` and `www.ecb.europa.eu` with redirects disabled. These servers can see normal connection metadata such as the source IP. The app sends no account details, price inputs or system telemetry. It caches only validated amounts, rates and timestamps.
+   - Package update checks run on demand via `checkupdates`, `paru`, `yay` or `winget`.
    - Gaming Hub is 100% read-only for Steam libraries and never injects into or modifies game memory or files.
 
 ## Reporting a Vulnerability
