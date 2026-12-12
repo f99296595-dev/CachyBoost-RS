@@ -67,7 +67,9 @@ use super::models::{
     CoreSnapshot, CpuSnapshot, DiskInfo, GpuSnapshot, MemorySnapshot, NetworkSnapshot,
     PartitionInfo, PowerSnapshot, StorageSnapshot, SystemSnapshot, TelemetryFrame,
 };
+use super::nvapi::NvApi;
 use super::nvml::NvmlClient;
+use super::wddm::Adapter;
 
 const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_FIXED: u32 = 3;
@@ -336,7 +338,7 @@ impl PdhCounters {
         let slice = unsafe { std::slice::from_raw_parts(items_ptr, item_count as usize) };
         let mut out = Vec::with_capacity(slice.len());
         for item in slice {
-            if item.FmtValue.CStatus == 0 {
+            if item.FmtValue.CStatus <= 1 {
                 let v = unsafe { item.FmtValue.Anonymous.doubleValue };
                 if v.is_finite() && v >= 0.0 {
                     let name = unsafe { wide_ptr_to_string(item.szName) };
@@ -382,9 +384,9 @@ impl PdhCounters {
         let slice = unsafe { std::slice::from_raw_parts(items_ptr, item_count as usize) };
         let mut out = Vec::with_capacity(slice.len());
         for item in slice {
-            if item.FmtValue.CStatus == 0 {
+            if item.FmtValue.CStatus <= 1 {
                 let v = unsafe { item.FmtValue.Anonymous.largeValue };
-                if v > 0 {
+                if v >= 0 {
                     let name = unsafe { wide_ptr_to_string(item.szName) };
                     out.push((name, v as u64));
                 }
@@ -395,8 +397,11 @@ impl PdhCounters {
 
     /// Task-Manager-accurate GPU utilization: sum active processes per `(luid, engtype)`
     /// and take the highest engine load so 3D + Copy + VideoDecode never over-count.
-    fn gpu_engine_max_pct(&self) -> Option<f32> {
-        let items = Self::read_named_doubles(self.gpu_util);
+    fn gpu_engine_max_pct(&self, adapter: Option<&Adapter>) -> Option<f32> {
+        let mut items = Self::read_named_doubles(self.gpu_util);
+        if let Some(a) = adapter {
+            items.retain(|(name, _)| name.to_ascii_lowercase().contains(&a.luid));
+        }
         if items.is_empty() {
             return None;
         }
@@ -420,8 +425,11 @@ impl PdhCounters {
     }
 
     /// Highest active GPU adapter memory counter (avoids double-counting iGPU + dGPU).
-    fn max_adapter_u64(counter: Option<isize>) -> Option<u64> {
-        let items = Self::read_named_u64s(counter);
+    fn max_adapter_u64(counter: Option<isize>, adapter: Option<&Adapter>) -> Option<u64> {
+        let mut items = Self::read_named_u64s(counter);
+        if let Some(a) = adapter {
+            items.retain(|(name, _)| name.to_ascii_lowercase().contains(&a.luid));
+        }
         items.into_iter().map(|(_, v)| v).max()
     }
 
@@ -665,6 +673,8 @@ struct GpuStatic {
 pub struct TelemetryEngine {
     pdh: PdhCounters,
     nvml: Option<NvmlClient>,
+    adapter: Option<Adapter>,
+    nvapi: Option<NvApi>,
     wlan: Option<WlanClient>,
     // CPU
     cpu_model: String,
@@ -728,12 +738,23 @@ impl TelemetryEngine {
         let nvml = NvmlClient::try_load();
         let wlan = WlanClient::try_load();
         let gpu = discover_primary_gpu();
+        let nvapi = if nvml.is_some() || gpu.vendor == "NVIDIA" {
+            NvApi::open(
+                nvml.as_ref().map_or(&gpu.model, NvmlClient::model),
+                nvml.as_ref().and_then(|client| client.pci),
+            )
+        } else {
+            None
+        };
+        let adapter = Adapter::find(nvml.as_ref(), &gpu.model);
         let (distro, kernel) = detect_windows_version();
         let past = Instant::now() - Duration::from_secs(60);
 
         let mut engine = Self {
             pdh: PdhCounters::new(),
             nvml,
+            nvapi,
+            adapter,
             wlan,
             cpu_model,
             phys_cores,
@@ -950,63 +971,43 @@ impl TelemetryEngine {
     }
 
     fn collect_gpu(&self) -> GpuSnapshot {
-        let gtt_used = PdhCounters::max_adapter_u64(self.pdh.gpu_shared);
-
-        // Highest-fidelity path: direct NVIDIA NVML live sensors
-        if let Some(ref nvml) = self.nvml {
-            let s = nvml.sample();
-            let pdh_load = self.pdh.gpu_engine_max_pct();
-            let mut profile = match s.pstate {
-                Some(ps) => format!("WDDM · P{}", ps),
-                None => "WDDM · NVML".into(),
-            };
-            if let Some(fp) = s.fan_pct {
-                profile.push_str(&format!(" · Fan {}%", fp));
+        let mut gpu = if let Some(client) = &self.nvml {
+            let mut gpu = client.snapshot();
+            if gpu.model.eq_ignore_ascii_case(&self.gpu.model) {
+                gpu.vram_total = gpu.vram_total.or(self.gpu.vram_total);
             }
-            return GpuSnapshot {
+            gpu
+        } else if self.gpu.present {
+            GpuSnapshot {
                 present: true,
-                card_id: "NVML 0".into(),
-                vendor: "NVIDIA".into(),
-                model: s.name,
-                driver: s.driver,
-                load_pct: s.load_pct.or(pdh_load),
-                core_mhz: s.core_mhz,
-                mem_mhz: s.mem_mhz,
-                temp_c: s.temp_c,
-                vram_used: s.vram_used.or_else(|| PdhCounters::max_adapter_u64(self.pdh.gpu_vram)),
-                vram_total: s.vram_total.or(self.gpu.vram_total),
-                gtt_used,
-                gtt_total: None,
-                power_w: s.power_w,
-                fan_rpm: None,
-                power_profile: profile,
-            };
-        }
-
-        if !self.gpu.present {
+                card_id: "WDDM".into(),
+                vendor: self.gpu.vendor.clone(),
+                model: self.gpu.model.clone(),
+                driver: self.gpu.driver.clone(),
+                vram_total: self.gpu.vram_total,
+                power_profile: "WDDM".into(),
+                ..Default::default()
+            }
+        } else {
             return GpuSnapshot::default();
+        };
+        if let Some(api) = &self.nvapi {
+            api.fill_missing(&mut gpu);
         }
-        let load_pct = self.pdh.gpu_engine_max_pct();
-        let vram_used = PdhCounters::max_adapter_u64(self.pdh.gpu_vram);
-
-        GpuSnapshot {
-            present: true,
-            card_id: "GPU 0".into(),
-            vendor: self.gpu.vendor.clone(),
-            model: self.gpu.model.clone(),
-            driver: self.gpu.driver.clone(),
-            load_pct,
-            core_mhz: None,
-            mem_mhz: None,
-            temp_c: None,
-            vram_used,
-            vram_total: self.gpu.vram_total,
-            gtt_used,
-            gtt_total: None,
-            power_w: None,
-            fan_rpm: None,
-            power_profile: "WDDM".into(),
+        let adapter = self.adapter.as_ref();
+        if let Some(a) = adapter {
+            a.fill_missing(&mut gpu);
         }
+        if adapter.is_some() || self.nvml.is_none() {
+            gpu.load_pct = gpu
+                .load_pct
+                .or_else(|| self.pdh.gpu_engine_max_pct(adapter));
+            gpu.vram_used = gpu
+                .vram_used
+                .or_else(|| PdhCounters::max_adapter_u64(self.pdh.gpu_vram, adapter));
+            gpu.gtt_used = PdhCounters::max_adapter_u64(self.pdh.gpu_shared, adapter);
+        }
+        gpu
     }
 
     fn collect_mem(&self) -> MemorySnapshot {
@@ -1602,10 +1603,12 @@ fn discover_primary_gpu() -> GpuStatic {
             driver,
             vram_total,
         };
-        if vendor == "NVIDIA" || vendor == "AMD" {
+        if vendor == "NVIDIA" {
             return cand;
         }
-        if fallback.is_none() {
+        if fallback.is_none()
+            || (vendor == "AMD" && fallback.as_ref().is_some_and(|g| g.vendor != "AMD"))
+        {
             fallback = Some(cand);
         }
     }

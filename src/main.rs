@@ -247,14 +247,25 @@ fn run_once(cfg: &AppConfig) {
     );
     if f.gpu.present {
         println!(
-            "GPU:     {} ({}) — {:.0}% @ {} | {} | VRAM {} / {}",
+            "GPU:     {} ({}) — {} @ {} | {} | VRAM {} / {} | Mem {} | Power {} | Fan {}",
             f.gpu.model,
             f.gpu.driver,
-            f.gpu.load_pct.unwrap_or(0.0),
+            f.gpu.load_text(),
             fmt_freq(f.gpu.core_mhz),
             fmt_temp(f.gpu.temp_c, cfg.temp_unit),
-            fmt_bytes(f.gpu.vram_used.unwrap_or(0)),
-            fmt_bytes(f.gpu.vram_total.unwrap_or(0)),
+            f.gpu
+                .vram_used
+                .map(fmt_bytes)
+                .unwrap_or_else(|| "N/A".into()),
+            f.gpu
+                .vram_total
+                .map(fmt_bytes)
+                .unwrap_or_else(|| "N/A".into()),
+            fmt_freq(f.gpu.mem_mhz),
+            f.gpu
+                .power_w
+                .map_or_else(|| "N/A".into(), |w| format!("{w:.1} W")),
+            f.gpu.fan_text(),
         );
     }
     let swap_lbl = if cfg!(windows) { "Pagefile" } else { "Swap" };

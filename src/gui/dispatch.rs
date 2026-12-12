@@ -62,7 +62,7 @@ impl GuiApp {
                 self.cfg.temp_unit = unit;
                 self.cfg.save();
                 if self.state.page == Page::Diagnostics {
-                    self.state.hwmon_sensors = read_hwmon_sensors(unit);
+                    self.state.hwmon_sensors = read_hwmon_sensors(unit, &self.frame);
                 }
             }
             Action::SelectPollMs(ms) => {
@@ -396,7 +396,7 @@ impl GuiApp {
                 self.spawn_sys_topic(SystemTopic::Startup, false);
             }
             Page::Diagnostics => {
-                self.state.hwmon_sensors = read_hwmon_sensors(self.cfg.temp_unit);
+                self.state.hwmon_sensors = read_hwmon_sensors(self.cfg.temp_unit, &self.frame);
             }
             _ => {}
         }

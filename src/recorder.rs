@@ -51,15 +51,21 @@ impl TelemetryRecorder {
         let elapsed = self.start.elapsed().as_secs_f32();
         let _ = writeln!(
             self.writer,
-            "{:.1},{:.1},{:.0},{:.1},{:.1},{:.1},{:.0},{:.1},{:.1},{:.1},{:.1},{:.2},{:.2},{:.2},{:.2}",
+            "{:.1},{:.1},{:.0},{:.1},{:.1},{},{},{},{:.1},{:.1},{:.1},{:.2},{:.2},{:.2},{:.2}",
             elapsed,
             f.cpu.total_load,
             f.cpu.avg_freq_mhz.unwrap_or(0.0),
             f.cpu.temp_c.unwrap_or(0.0),
             f.cpu.power_w.unwrap_or(0.0),
-            f.gpu.load_pct.unwrap_or(0.0),
-            f.gpu.core_mhz.unwrap_or(0.0),
-            f.gpu.temp_c.unwrap_or(0.0),
+            f.gpu
+                .load_pct
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_default(),
+            f.gpu
+                .core_mhz
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_default(),
+            f.gpu.temp_c.map(|v| format!("{v:.1}")).unwrap_or_default(),
             f.mem.percent_used,
             f.mem.used as f64 * INV_MIB,
             f.mem.swap_pct,
@@ -241,13 +247,53 @@ pub struct SensorReading {
     pub hot: bool,
 }
 
+// Use the same physical adapter and fallback readings as the live graphs.
+fn gpu_readings(frame: &TelemetryFrame, unit: TempUnit) -> Vec<SensorReading> {
+    let gpu = &frame.gpu;
+    let mut out = Vec::new();
+    if !gpu.present {
+        return out;
+    }
+    let mut push = |label: &str, value: String, hot| {
+        out.push(SensorReading {
+            chip: format!("{} GPU", gpu.vendor),
+            label: label.into(),
+            value,
+            hot,
+        })
+    };
+    if let Some(t) = gpu.temp_c {
+        push("GPU Temp", fmt_temp(Some(t), unit), t >= 80.0);
+    }
+    if let Some(mhz) = gpu.core_mhz {
+        push("Core Clock", format!("{mhz:.0} MHz"), false);
+    }
+    if let Some(mhz) = gpu.mem_mhz {
+        push("Mem Clock", format!("{mhz:.0} MHz"), false);
+    }
+    if let Some(w) = gpu.power_w {
+        push("Board Power", format!("{w:.1} W"), false);
+    }
+    if gpu.fan_pct.is_some() || gpu.fan_rpm.is_some() {
+        push("GPU Fan", gpu.fan_text(), false);
+    }
+    if gpu.power_profile.starts_with('P') {
+        push("Perf State", gpu.power_profile.clone(), false);
+    }
+    out
+}
+
 /// Read live hardware sensors on demand (`hwmon` on Linux, Win32 system/power sensors on Windows).
 #[cfg(unix)]
-pub fn read_hwmon_sensors(unit: TempUnit) -> Vec<SensorReading> {
-    use std::fs;
+pub fn read_hwmon_sensors(unit: TempUnit, frame: &TelemetryFrame) -> Vec<SensorReading> {
     use crate::sysfs::read_text_once;
+    use std::fs;
 
-    let mut out = Vec::new();
+    let mut out = if frame.gpu.vendor == "NVIDIA" {
+        gpu_readings(frame, unit)
+    } else {
+        Vec::new()
+    };
     let Ok(rd) = fs::read_dir("/sys/class/hwmon") else {
         return out;
     };
@@ -293,64 +339,12 @@ pub fn read_hwmon_sensors(unit: TempUnit) -> Vec<SensorReading> {
 }
 
 #[cfg(windows)]
-pub fn read_hwmon_sensors(unit: TempUnit) -> Vec<SensorReading> {
+pub fn read_hwmon_sensors(unit: TempUnit, frame: &TelemetryFrame) -> Vec<SensorReading> {
     use std::mem::{size_of, zeroed};
     use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
-    let mut out = Vec::new();
-
-    // 1. Live NVIDIA NVML hardware sensors (Temp, Clocks, Power W, Fan %, P-State)
-    if let Some(nv) = crate::telemetry::nvml::read_nvml_once() {
-        if let Some(t) = nv.temp_c {
-            out.push(SensorReading {
-                chip: "NVIDIA NVML".into(),
-                label: "GPU Temp".into(),
-                value: fmt_temp(Some(t), unit),
-                hot: t >= 80.0,
-            });
-        }
-        if let Some(c) = nv.core_mhz {
-            out.push(SensorReading {
-                chip: "NVIDIA NVML".into(),
-                label: "Core Clock".into(),
-                value: format!("{:.0} MHz", c),
-                hot: false,
-            });
-        }
-        if let Some(m) = nv.mem_mhz {
-            out.push(SensorReading {
-                chip: "NVIDIA NVML".into(),
-                label: "Mem Clock".into(),
-                value: format!("{:.0} MHz", m),
-                hot: false,
-            });
-        }
-        if let Some(w) = nv.power_w {
-            out.push(SensorReading {
-                chip: "NVIDIA NVML".into(),
-                label: "Board Power".into(),
-                value: format!("{:.1} W", w),
-                hot: false,
-            });
-        }
-        if let Some(f) = nv.fan_pct {
-            out.push(SensorReading {
-                chip: "NVIDIA NVML".into(),
-                label: "GPU Fan".into(),
-                value: format!("{}%", f),
-                hot: false,
-            });
-        }
-        if let Some(ps) = nv.pstate {
-            out.push(SensorReading {
-                chip: "NVIDIA NVML".into(),
-                label: "Perf State".into(),
-                value: format!("P{}", ps),
-                hot: false,
-            });
-        }
-    }
+    let mut out = gpu_readings(frame, unit);
 
     // 2. ACPI Thermal Zones via PDH
     for (zone, temp_c) in crate::telemetry::windows::read_acpi_thermal_zones_once()

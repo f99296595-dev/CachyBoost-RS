@@ -118,28 +118,71 @@ pub fn render_gpu(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_>) {
     let charts = Charts::new(cfg, ctx.history);
     let gap = 12.0;
 
-    let top = UiRect::new(area.x, area.y, area.w, 96.0);
+    let top = UiRect::new(area.x, area.y, area.w, 126.0);
     c.draw_card(top, false);
-    c.draw_text_clipped(&f.gpu.model, (top.x + 16.0, top.y + 12.0), 16.0, true, p.text_primary, top.w - 220.0);
-
+    let text_width = top.w
+        - if ctx.integ.lact_installed {
+            190.0
+        } else {
+            32.0
+        };
+    c.draw_text_clipped(
+        &f.gpu.model,
+        (top.x + 16.0, top.y + 12.0),
+        16.0,
+        true,
+        p.text_primary,
+        text_width,
+    );
     let sub = format!(
-        "{}: {}  ·  Driver: {}  ·  Vendor: {}  ·  Profile: {}",
-        if cfg!(windows) { "Adapter" } else { "DRM" },
+        "{}  ·  {}  ·  {}  ·  {}",
         f.gpu.card_id, f.gpu.driver, f.gpu.vendor, f.gpu.power_profile,
     );
-    c.draw_text_clipped(&sub, (top.x + 16.0, top.y + 38.0), 12.0, false, p.text_secondary, top.w - 220.0);
-
-    let live = format!(
-        "{}: {:.0}%   ·   Core: {}   ·   Mem: {}   ·   Temp: {}   ·   Power: {}   ·   Fan: {}",
-        ctx.tr("Load", "Загрузка"),
-        f.gpu.load_pct.unwrap_or(0.0),
-        fmt_freq(f.gpu.core_mhz),
-        fmt_freq(f.gpu.mem_mhz),
-        fmt_temp(f.gpu.temp_c, cfg.temp_unit),
-        f.gpu.power_w.map(|w| format!("{:.1} W", w)).unwrap_or_else(|| "N/A".into()),
-        f.gpu.fan_rpm.map(|r| format!("{} RPM", r)).unwrap_or_else(|| "N/A".into()),
+    c.draw_text_clipped(
+        &sub,
+        (top.x + 16.0, top.y + 38.0),
+        12.0,
+        false,
+        p.text_secondary,
+        text_width,
     );
-    c.draw_text_clipped(&live, (top.x + 16.0, top.y + 62.0), 12.0, true, p.accent_secondary, top.w - 32.0);
+
+    let mut temperature = fmt_temp(f.gpu.temp_c, cfg.temp_unit);
+    if let Some(source) = f.gpu.temp_source {
+        temperature.push_str(&format!(" ({source})"));
+    }
+    let readings = [
+        (ctx.tr("Temperature", "Температура"), temperature),
+        (ctx.tr("Load", "Загрузка"), f.gpu.load_text()),
+        (
+            ctx.tr("Power", "Мощность"),
+            f.gpu
+                .power_w
+                .map_or_else(|| "N/A".into(), |w| format!("{w:.1} W")),
+        ),
+        (
+            ctx.tr("Core clock", "Частота ядра"),
+            fmt_freq(f.gpu.core_mhz),
+        ),
+        (
+            ctx.tr("Memory clock", "Частота памяти"),
+            fmt_freq(f.gpu.mem_mhz),
+        ),
+        (ctx.tr("Fan", "Вентилятор"), f.gpu.fan_text()),
+    ];
+    let col = (top.w - 24.0) / 3.0;
+    for (i, (label, value)) in readings.iter().enumerate() {
+        let x = top.x + 16.0 + (i % 3) as f32 * col;
+        let y = top.y + 65.0 + (i / 3) as f32 * 27.0;
+        c.draw_text_clipped(
+            &format!("{label}: {value}"),
+            (x, y),
+            12.0,
+            true,
+            p.accent_secondary,
+            col - 8.0,
+        );
+    }
 
     if ctx.integ.lact_installed {
         c.draw_button(
@@ -166,38 +209,44 @@ pub fn render_gpu(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_>) {
         p.text_primary,
     );
 
-    let (vu, vt) = (f.gpu.vram_used.unwrap_or(0), f.gpu.vram_total.unwrap_or(0));
-    let vpct = if vt > 0 { vu as f32 * 100.0 / vt as f32 } else { 0.0 };
-    c.draw_text(
-        &format!("VRAM: {} / {} ({:.1}%)", fmt_bytes(vu), fmt_bytes(vt), vpct),
-        mem_card.x + 16.0,
-        mem_card.y + 38.0,
-        12.0,
-        false,
-        p.text_secondary,
-    );
-    c.draw_progress_bar(UiRect::new(mem_card.x + 16.0, mem_card.y + 56.0, mem_card.w - 32.0, 10.0), vpct, p.accent_primary);
-
-    let (gu, gt) = (f.gpu.gtt_used.unwrap_or(0), f.gpu.gtt_total.unwrap_or(0));
-    let gpct = if gt > 0 { gu as f32 * 100.0 / gt as f32 } else { 0.0 };
-    let shared_lbl = if cfg!(windows) {
-        if gt > 0 {
-            format!("Shared: {} / {} ({:.1}%)", fmt_bytes(gu), fmt_bytes(gt), gpct)
-        } else {
-            format!("Shared: {}", fmt_bytes(gu))
-        }
+    let shared = if cfg!(windows) {
+        ctx.tr("Shared", "Общая")
     } else {
-        format!("GTT: {} / {} ({:.1}%)", fmt_bytes(gu), fmt_bytes(gt), gpct)
+        "GTT"
     };
-    c.draw_text(
-        &shared_lbl,
-        mem_card.x + 16.0,
-        mem_card.y + 74.0,
-        12.0,
-        false,
-        p.text_secondary,
-    );
-    c.draw_progress_bar(UiRect::new(mem_card.x + 16.0, mem_card.y + 92.0, mem_card.w - 32.0, 10.0), gpct, p.accent_secondary);
+    for (label, used, total, row, color) in [
+        (
+            "VRAM",
+            f.gpu.vram_used,
+            f.gpu.vram_total,
+            38.0,
+            p.accent_primary,
+        ),
+        (
+            shared,
+            f.gpu.gtt_used,
+            f.gpu.gtt_total,
+            74.0,
+            p.accent_secondary,
+        ),
+    ] {
+        let mut text = format!("{label}: {}", used.map_or_else(|| "N/A".into(), fmt_bytes));
+        let mut pct = 0.0;
+        if let Some(t) = total.filter(|t| *t > 0) {
+            text.push_str(&format!(" / {}", fmt_bytes(t)));
+            if let Some(u) = used {
+                pct = u as f32 * 100.0 / t as f32;
+                text.push_str(&format!(" ({pct:.1}%)"));
+            }
+        }
+        let y = mem_card.y + row;
+        c.draw_text(&text, mem_card.x + 16.0, y, 12.0, false, p.text_secondary);
+        c.draw_progress_bar(
+            UiRect::new(mem_card.x + 16.0, y + 18.0, mem_card.w - 32.0, 10.0),
+            pct,
+            color,
+        );
+    }
 
     let ch_y = mem_y + mem_card.h + gap;
     let ch_h = (area.y + area.h - ch_y).max(160.0);

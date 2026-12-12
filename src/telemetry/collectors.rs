@@ -207,10 +207,30 @@ impl CpuState {
 
 pub(super) struct GpuState {
     pub info: GpuDiscovered,
+    pub nvml: Option<super::nvml::NvmlClient>,
 }
 
 impl GpuState {
     pub fn collect(&self, reader: &mut FastSysReader, shared: &mut SharedSensorCache) -> GpuSnapshot {
+        if let Some(client) = &self.nvml {
+            let mut gpu = client.snapshot();
+            if self.info.present {
+                let mut sensor = |path: Option<&str>| path.and_then(|p| shared.read_i64(p, 200));
+                gpu.temp_c = gpu.temp_c.or_else(|| {
+                    sensor(self.info.temp_path.as_deref()).and_then(parse_millidegrees)
+                });
+                if gpu.temp_source.is_none() && gpu.temp_c.is_some() {
+                    gpu.temp_source = Some("hwmon");
+                }
+                gpu.fan_rpm = sensor(self.info.fan_path.as_deref()).filter(|rpm| *rpm >= 0);
+                gpu.power_w = gpu.power_w.or_else(|| {
+                    sensor(self.info.power_path.as_deref())
+                        .filter(|v| *v >= 0)
+                        .map(|v| v as f32 / 1e6)
+                });
+            }
+            return gpu;
+        }
         let g = &self.info;
         if !g.present {
             return GpuSnapshot::default();
@@ -264,6 +284,8 @@ impl GpuState {
             gtt_total: g.gtt_total,
             power_w,
             fan_rpm,
+            fan_pct: None,
+            temp_source: temp_c.map(|_| "hwmon"),
             power_profile,
         }
     }

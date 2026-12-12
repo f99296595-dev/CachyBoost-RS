@@ -469,7 +469,11 @@ impl<'a> UiCanvas<'a> {
             self.stroke_arc((cx, cy), spec.radius, start_deg, val_sweep, col, thick);
         }
 
-        let val_str = format!("{:.0}%", clamped);
+        let val_str = if clamped.is_finite() {
+            format!("{clamped:.0}%")
+        } else {
+            "N/A".into()
+        };
         let vw = self.measure(&val_str, 22.0, true);
         self.draw_text(&val_str, cx - vw * 0.5, cy - 14.0, 22.0, true, p.text_primary);
 

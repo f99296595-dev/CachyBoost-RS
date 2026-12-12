@@ -1,6 +1,6 @@
 [package]
 name = "cachyboost-rs"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 rust-version = "1.78"
 description = "Ultra-low-RAM native HiDPI Linux & Windows Performance Control Center in pure Rust"
@@ -9,6 +9,7 @@ keywords = ["linux", "windows", "cachyos", "monitor", "performance"]
 categories = ["os::linux-apis", "os::windows-apis", "gui", "command-line-utilities"]
 
 [dependencies]
+libloading = "0.8"
 fontdue = "0.9"
 roxmltree = { version = "0.21", default-features = false, features = ["std"] }
 softbuffer = "0.4"
@@ -22,6 +23,7 @@ winit = { version = "0.30", default-features = false, features = ["wayland", "wa
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Wdk_System_SystemInformation",
+    "Wdk_Graphics_Direct3D",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",

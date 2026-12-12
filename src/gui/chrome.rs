@@ -371,7 +371,7 @@ pub fn render_mini_hud(c: &mut UiCanvas<'_>, ctx: &RenderCtx<'_>) {
     c.draw_text("GPU", c2x, card.y + 11.0, 10.5, true, p.text_muted);
     c.register_hit(UiRect::new(c2x, card.y + 10.0, 44.0, 16.0), Action::MiniHudJump(Page::Gpu));
     c.draw_text(
-        &format!("{:.0}%", f.gpu.load_pct.unwrap_or(0.0)),
+        &f.gpu.load_text(),
         c2x,
         card.y + 25.0,
         18.0,

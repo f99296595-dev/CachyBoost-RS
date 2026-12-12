@@ -402,8 +402,8 @@ fn render_tui(
                 let gl = f.gpu.load_pct.unwrap_or(0.0);
                 let _ = writeln!(
                     buf,
-                    "\x1b[1mGPU\x1b[0m  {:5.1}%  \x1b[35m{}\x1b[0m  {}  {}  {}",
-                    gl,
+                    "\x1b[1mGPU\x1b[0m  {:>6}  \x1b[35m{}\x1b[0m  {}  {}  {}",
+                    f.gpu.load_text(),
                     bar(gl, bar_w),
                     fmt_freq(f.gpu.core_mhz),
                     fmt_temp(f.gpu.temp_c, cfg.temp_unit),
@@ -491,10 +491,10 @@ fn render_tui(
         TuiTab::GpuRam => {
             let _ = writeln!(
                 buf,
-                "\x1b[1mGPU:\x1b[0m {} ({})  Load: {:.0}%  Core: {}  Temp: {}  Power: {}",
+                "\x1b[1mGPU:\x1b[0m {} ({})  Load: {}  Core: {}  Temp: {}  Power: {}",
                 f.gpu.model,
                 f.gpu.driver,
-                f.gpu.load_pct.unwrap_or(0.0),
+                f.gpu.load_text(),
                 fmt_freq(f.gpu.core_mhz),
                 fmt_temp(f.gpu.temp_c, cfg.temp_unit),
                 f.gpu.power_w.map(|w| format!("{:.1} W", w)).unwrap_or_else(|| "N/A".into())

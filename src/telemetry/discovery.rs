@@ -181,7 +181,10 @@ pub(super) fn resolve_apu_ppt(hwmons: &HashMap<String, Vec<PathBuf>>) -> Option<
     None
 }
 
-pub(super) fn discover_primary_gpu(hwmons: &HashMap<String, Vec<PathBuf>>) -> GpuDiscovered {
+pub(super) fn discover_primary_gpu(
+    hwmons: &HashMap<String, Vec<PathBuf>>,
+    nvml: Option<&super::nvml::NvmlClient>,
+) -> GpuDiscovered {
     let mut res = GpuDiscovered::default();
     let Ok(rd) = fs::read_dir("/sys/class/drm") else {
         return res;
@@ -208,6 +211,17 @@ pub(super) fn discover_primary_gpu(hwmons: &HashMap<String, Vec<PathBuf>>) -> Gp
             "0x10de" => ("NVIDIA", "NVIDIA Graphics"),
             _ => continue,
         };
+
+        // Never attach an integrated GPU's sysfs readings to an NVIDIA snapshot.
+        if let Some(client) = nvml {
+            let Some((domain, bus, slot)) = client.pci else {
+                continue;
+            };
+            let bdf = format!("{domain:04x}:{bus:02x}:{slot:02x}.0");
+            if vendor != "NVIDIA" || !fs::canonicalize(&dev).is_ok_and(|p| p.ends_with(bdf)) {
+                continue;
+            }
+        }
 
         res.present = true;
         res.card = card.file_name().unwrap_or_default().to_string_lossy().into_owned();

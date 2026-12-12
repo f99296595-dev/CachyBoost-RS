@@ -87,8 +87,13 @@ jobs:
 
       - name: Merge SHA256SUMS
         run: |
-          cat artifacts/*.sha256 > artifacts/SHA256SUMS.txt
-          rm -f artifacts/*.sha256
+          cd artifacts
+          unzip -p cachyboost-rs-windows-x86_64.zip cachyboost-rs.exe > cachyboost-rs.exe
+          test -s cachyboost-rs.exe
+          cat *.sha256 > SHA256SUMS.txt
+          sha256sum cachyboost-rs.exe >> SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          rm -f *.sha256
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -97,4 +102,5 @@ jobs:
           files: |
             artifacts/cachyboost-rs-linux-x86_64.tar.gz
             artifacts/cachyboost-rs-windows-x86_64.zip
+            artifacts/cachyboost-rs.exe
             artifacts/SHA256SUMS.txt

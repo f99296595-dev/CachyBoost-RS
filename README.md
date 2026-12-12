@@ -45,6 +45,12 @@
 13. **Live monitor** (`Ctrl+M` or `--monitor`) shows CPU and GPU load, RAM usage, CPU and GPU temperatures, disk reads and writes, and network download and upload on one timeline.
 14. **Robux prices** compares one-time web packages of 500, 1,000 or 2,000 Robux in Canada, the US, the UK and Germany. Adjust your own USD price per 500 to compare the cost of the same quantity.
 
+### GPU sensor support
+
+The GPU page identifies the temperature source next to the reading. On Windows the app first tries the NVIDIA driver's [NVML temperature APIs](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceQueries.html), then checks [NVAPI](https://docs.nvidia.com/nvapi/group__gputhermal.html) for missing GeForce readings. It also queries [Windows driver performance data](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/d3dkmdt/ns-d3dkmdt-_dxgk_adapter_perfdata) for supported NVIDIA, AMD and Intel adapters. The Windows power percentage cannot supply board watts. Linux uses NVIDIA NVML when available, with DRM and hwmon support for other drivers.
+
+The app monitors one GPU at a time, preferring the first accessible NVML device. When Windows identifies a matching adapter, GPU counters are filtered by its LUID. Sensor availability depends on the GPU and driver. Missing GPU values appear as N/A on the GPU page and blank fields in CSV recordings. A reported fan speed of 0% remains valid.
+
 ### Live monitor
 
 Hover over a graph to compare all nine readings at the same instant. Press **Space** to freeze the graphs while alerts, CSV recording and the header continue updating. Press **Space** again to catch up with the live data. Leaving the page clears the frozen view.
@@ -84,7 +90,8 @@ See [SECURITY.md](SECURITY.md) for the complete threat model. Highlights:
 ### Prebuilt Binaries (GitHub Releases)
 
 Pushing a version tag (e.g. `git tag v0.3.0 && git push origin v0.3.0`) triggers `.github/workflows/release.yml`, automatically building and publishing:
-- **`cachyboost-rs-windows-x86_64.zip`** — standalone portable `cachyboost-rs.exe` (Windows 10/11 x64, zero DLL dependencies)
+- **[`cachyboost-rs.exe`](https://github.com/f99296595-dev/CachyBoost-RS/releases/latest/download/cachyboost-rs.exe)** — portable executable for Windows 10/11 x64
+- **`cachyboost-rs-windows-x86_64.zip`** — the same executable with README and license
 - **`cachyboost-rs-linux-x86_64.tar.gz`** — native x86_64 Linux binary
 - **`SHA256SUMS.txt`** — verification checksums
 

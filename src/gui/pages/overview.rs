@@ -33,14 +33,14 @@ pub fn render(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, ctx: &Rend
         ),
         (
             "GPU",
-            format!("{:.0}%", f.gpu.load_pct.unwrap_or(0.0)),
+            f.gpu.load_text(),
             if f.gpu.core_mhz.is_some() || f.gpu.temp_c.is_some() {
                 format!("{}  ·  {}", fmt_freq(f.gpu.core_mhz), fmt_temp(f.gpu.temp_c, cfg.temp_unit))
             } else {
                 format!(
                     "VRAM {} / {}",
-                    fmt_bytes(f.gpu.vram_used.unwrap_or(0)),
-                    fmt_bytes(f.gpu.vram_total.unwrap_or(0))
+                    f.gpu.vram_used.map_or_else(|| "N/A".into(), fmt_bytes),
+                    f.gpu.vram_total.map_or_else(|| "N/A".into(), fmt_bytes)
                 )
             },
             if f.gpu.present { f.gpu.model.clone() } else { "N/A".into() },
@@ -122,7 +122,7 @@ pub fn render(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, ctx: &Rend
     let gpu_t = if f.gpu.temp_c.is_some() {
         fmt_temp(f.gpu.temp_c, cfg.temp_unit)
     } else {
-        fmt_bytes(f.gpu.vram_used.unwrap_or(0))
+        f.gpu.vram_used.map_or_else(|| "N/A".into(), fmt_bytes)
     };
     let ram_u = fmt_bytes(f.mem.used);
 
@@ -137,7 +137,7 @@ pub fn render(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, ctx: &Rend
     c.draw_arc_gauge(GaugeSpec {
         center: (gcard.x + slot_w * 1.5, cy),
         radius,
-        pct: f.gpu.load_pct.unwrap_or(0.0),
+        pct: f.gpu.load_pct.unwrap_or(f32::NAN),
         title: "GPU",
         subtitle: &gpu_t,
         accent: p.accent_secondary,

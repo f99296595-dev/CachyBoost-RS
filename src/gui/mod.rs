@@ -107,7 +107,7 @@ pub fn render_screenshot(
         state.sys_output = inspect_startup(cfg.lang);
     }
     if page == Page::Diagnostics {
-        state.hwmon_sensors = read_hwmon_sensors(cfg.temp_unit);
+        state.hwmon_sensors = read_hwmon_sensors(cfg.temp_unit, &frame);
     }
     if page == Page::Processes {
         if let Some(first) = procs.iter().max_by_key(|p| p.rss_bytes) {
@@ -786,7 +786,7 @@ impl ApplicationHandler for GuiApp {
                 self.procs = self.proc_scanner.scan();
             }
             if self.state.page == Page::Diagnostics && !self.state.mini_hud {
-                self.state.hwmon_sensors = read_hwmon_sensors(self.cfg.temp_unit);
+                self.state.hwmon_sensors = read_hwmon_sensors(self.cfg.temp_unit, &self.frame);
             }
             need_redraw = true;
         }

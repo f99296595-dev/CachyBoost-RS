@@ -45,7 +45,44 @@ pub struct GpuSnapshot {
     pub gtt_total: Option<u64>,
     pub power_w: Option<f32>,
     pub fan_rpm: Option<i64>,
+    pub fan_pct: Option<u32>,
+    pub temp_source: Option<&'static str>,
     pub power_profile: String,
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn clock_mhz(hz: u64) -> Option<f32> {
+    (1_000_000..=100_000_000_000)
+        .contains(&hz)
+        .then_some(hz as f32 / 1e6)
+}
+
+impl GpuSnapshot {
+    #[cfg(any(windows, test))]
+    pub(super) fn apply_driver_metrics(&mut self, deci_c: u32, memory_hz: u64, rpm: u32) {
+        if self.temp_c.is_none() && (10..=1300).contains(&deci_c) {
+            self.temp_c = Some(deci_c as f32 / 10.0);
+            self.temp_source = Some("WDDM");
+        }
+        self.mem_mhz = self.mem_mhz.or_else(|| clock_mhz(memory_hz));
+        if self.fan_rpm.is_none() && (1..=50_000).contains(&rpm) {
+            self.fan_rpm = Some(rpm.into());
+        }
+    }
+
+    pub fn fan_text(&self) -> String {
+        match (self.fan_rpm, self.fan_pct) {
+            (Some(r), Some(p)) => format!("{r} RPM ({p}%)"),
+            (Some(r), None) => format!("{r} RPM"),
+            (None, Some(p)) => format!("{p}%"),
+            _ => "N/A".into(),
+        }
+    }
+
+    pub fn load_text(&self) -> String {
+        self.load_pct
+            .map_or_else(|| "N/A".into(), |v| format!("{v:.0}%"))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -146,4 +183,40 @@ pub struct TelemetryFrame {
     pub power: PowerSnapshot,
     pub system: SystemSnapshot,
     pub self_rss_mib: f32,
+}
+
+#[cfg(test)]
+mod gpu_tests {
+    use super::*;
+
+    #[test]
+    fn wddm_units_and_missing_data() {
+        let mut gpu = GpuSnapshot::default();
+        gpu.apply_driver_metrics(0, 0, u32::MAX);
+        assert!(gpu.temp_c.is_none() && gpu.mem_mhz.is_none() && gpu.fan_rpm.is_none());
+        assert_eq!(gpu.load_text(), "N/A");
+        gpu.apply_driver_metrics(628, 1_750_000_000, 1370);
+        assert_eq!(gpu.temp_c, Some(62.8));
+        assert_eq!(gpu.temp_source, Some("WDDM"));
+        assert_eq!(gpu.mem_mhz, Some(1750.0));
+        assert_eq!(gpu.fan_text(), "1370 RPM");
+        assert!(gpu.power_w.is_none());
+    }
+
+    #[test]
+    fn driver_only_fills_gaps_and_keeps_stopped_fans() {
+        let mut gpu = GpuSnapshot {
+            temp_c: Some(51.0),
+            mem_mhz: Some(810.0),
+            fan_pct: Some(0),
+            load_pct: Some(0.0),
+            ..Default::default()
+        };
+        gpu.apply_driver_metrics(482, 7_000_000_000, 0);
+        assert_eq!(gpu.temp_c, Some(51.0));
+        assert_eq!(gpu.mem_mhz, Some(810.0));
+        assert_eq!(gpu.fan_text(), "0%");
+        assert_eq!(gpu.load_text(), "0%");
+        assert!(clock_mhz(u64::MAX).is_none());
+    }
 }

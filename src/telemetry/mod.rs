@@ -8,7 +8,10 @@ mod collectors;
 mod discovery;
 mod models;
 #[cfg(windows)]
-pub(crate) mod nvml;
+mod nvapi;
+mod nvml;
+#[cfg(windows)]
+mod wddm;
 #[cfg(windows)]
 pub(crate) mod windows;
 
@@ -110,6 +113,7 @@ impl TelemetryEngine {
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
         let past = Instant::now() - Duration::from_secs(60);
 
+        let nvml = nvml::NvmlClient::try_load();
         let mut engine = Self {
             reader: FastSysReader::new(),
             shared: SharedSensorCache::new(),
@@ -136,7 +140,8 @@ impl TelemetryEngine {
                 cached_profile: "N/A".into(),
             },
             gpu: GpuState {
-                info: discover_primary_gpu(&hwmons),
+                info: discover_primary_gpu(&hwmons, nvml.as_ref()),
+                nvml,
             },
             mem: MemState {
                 page_size,
