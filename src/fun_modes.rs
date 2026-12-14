@@ -12,7 +12,7 @@ use crate::config::{
 };
 use crate::gui::actions::Action;
 use crate::gui::canvas::{UiCanvas, UiRect};
-use crate::gui::chrome::SIDEBAR_W;
+use crate::gui::chrome::{sidebar_nav_bottom, SIDEBAR_W};
 use crate::gui::state::{AppUiState, Page};
 use crate::theme::{Rgba, THEMES};
 
@@ -155,6 +155,67 @@ impl FunModesState {
             self.dementia_baseline = Some(VisualPreferences::capture(cfg));
         } else if let Some(base) = self.dementia_baseline.take() {
             base.restore(cfg);
+        }
+    }
+
+    /// Return a config snapshot safe to persist to disk: while Dementia Mode is active,
+    /// temporary amnesia glitches are NOT written over the user's real visual preferences.
+    pub fn config_for_save(&self, cfg: &AppConfig) -> AppConfig {
+        let mut out = cfg.clone();
+        if out.dementia_mode {
+            if let Some(base) = &self.dementia_baseline {
+                base.clone().restore(&mut out);
+            }
+        }
+        out
+    }
+
+    /// Keep the Dementia baseline in sync when the user explicitly changes a visual setting.
+    pub fn note_user_theme(&mut self, theme: &str) {
+        if let Some(b) = &mut self.dementia_baseline {
+            b.theme = theme.to_string();
+        }
+    }
+
+    pub fn note_user_surface(&mut self, surface: SurfaceStyle) {
+        if let Some(b) = &mut self.dementia_baseline {
+            b.surface_style = surface;
+        }
+    }
+
+    pub fn note_user_corner(&mut self, corner: CornerStyle) {
+        if let Some(b) = &mut self.dementia_baseline {
+            b.corner_style = corner;
+        }
+    }
+
+    pub fn note_user_density(&mut self, compact: bool) {
+        if let Some(b) = &mut self.dementia_baseline {
+            b.compact_density = compact;
+        }
+    }
+
+    pub fn note_user_lang(&mut self, lang: Lang) {
+        if let Some(b) = &mut self.dementia_baseline {
+            b.lang = lang;
+        }
+    }
+
+    pub fn note_user_temp_unit(&mut self, unit: TempUnit) {
+        if let Some(b) = &mut self.dementia_baseline {
+            b.temp_unit = unit;
+        }
+    }
+
+    pub fn note_user_poll_ms(&mut self, ms: u64) {
+        if let Some(b) = &mut self.dementia_baseline {
+            b.poll_ms = ms;
+        }
+    }
+
+    pub fn note_user_chart_window(&mut self, win: ChartWindow) {
+        if let Some(b) = &mut self.dementia_baseline {
+            b.chart_window = win;
         }
     }
 
@@ -513,11 +574,14 @@ pub fn render_dopamine_overlay(c: &mut UiCanvas<'_>, state: &AppUiState, lang: L
         return;
     }
     let fun = &state.fun;
+    let nav_bottom = sidebar_nav_bottom(c.height(), true);
+    let max_pit_h = (c.height() - 90.0 - nav_bottom - 6.0).clamp(78.0, PIT_HEIGHT);
+    let compact_pit = max_pit_h < 94.0;
     let r = UiRect::new(
         12.0,
-        c.height() - 90.0 - PIT_HEIGHT,
+        c.height() - 90.0 - max_pit_h,
         SIDEBAR_W - 24.0,
-        PIT_HEIGHT,
+        max_pit_h,
     );
     let green = Rgba::rgb(0x39, 0xEF, 0xB0);
     let neon = if fun.in_target() {
@@ -535,10 +599,12 @@ pub fn render_dopamine_overlay(c: &mut UiCanvas<'_>, state: &AppUiState, lang: L
         lang.tr("Dopamine", "Дофамин"),
         fun.dopamine_level
     );
-    c.draw_text(&label, r.x + 10.0, r.y + 8.0, 12.0, true, neon);
-    c.draw_text("Ctrl+D", r.x + 139.0, r.y + 9.0, 11.0, true, white);
-    let track = UiRect::new(r.x + 10.0, r.y + 28.0, r.w - 20.0, 8.0);
-    c.fill_rounded_rect(track, 4.0, Rgba::rgb(56, 65, 84));
+    let top_y = if compact_pit { 6.0 } else { 8.0 };
+    c.draw_text(&label, r.x + 10.0, r.y + top_y, 11.5, true, neon);
+    c.draw_text("Ctrl+D", r.x + 139.0, r.y + top_y + 1.0, 10.5, true, white);
+    let track_y = if compact_pit { 24.0 } else { 28.0 };
+    let track = UiRect::new(r.x + 10.0, r.y + track_y, r.w - 20.0, 7.0);
+    c.fill_rounded_rect(track, 3.5, Rgba::rgb(56, 65, 84));
     let x = |v: f32| track.x + track.w * v / 100.0;
     c.fill_rect(
         UiRect::new(
@@ -550,8 +616,8 @@ pub fn render_dopamine_overlay(c: &mut UiCanvas<'_>, state: &AppUiState, lang: L
         green,
     );
     let marker = x(fun.dopamine_level);
-    c.draw_circle(marker, track.y + 4.0, 6.0, Rgba::rgb(12, 16, 24));
-    c.draw_circle(marker, track.y + 4.0, 4.0, white);
+    c.draw_circle(marker, track.y + 3.5, 5.5, Rgba::rgb(12, 16, 24));
+    c.draw_circle(marker, track.y + 3.5, 3.8, white);
     let score = format!(
         "{} {}   ·   {} {}",
         lang.tr("Streak", "Серия"),
@@ -559,8 +625,10 @@ pub fn render_dopamine_overlay(c: &mut UiCanvas<'_>, state: &AppUiState, lang: L
         lang.tr("Best", "Рекорд"),
         fun.best_streak
     );
-    c.draw_text_clipped(&score, (r.x + 10.0, r.y + 44.0), 11.5, true, white, track.w);
-    let btn = UiRect::new(track.x, r.y + 63.0, track.w, 28.0);
+    let score_y = if compact_pit { 37.0 } else { 44.0 };
+    c.draw_text_clipped(&score, (r.x + 10.0, r.y + score_y), 11.0, true, white, track.w);
+    let btn_h = if compact_pit { 24.0 } else { 28.0 };
+    let btn = UiRect::new(track.x, r.y + r.h - btn_h - 7.0, track.w, btn_h);
     let label = if fun.cooling_down(Instant::now()) {
         lang.tr("Recharging…", "Зарядка…")
     } else if fun.in_target() {
@@ -583,7 +651,7 @@ pub fn render_dopamine_overlay(c: &mut UiCanvas<'_>, state: &AppUiState, lang: L
     c.draw_text(
         label,
         btn.x + (btn.w - text_w) * 0.5,
-        btn.y + 7.0,
+        btn.y + (btn.h - 12.0) * 0.5,
         11.5,
         true,
         Rgba::rgb(6, 11, 18),
@@ -711,5 +779,38 @@ mod tests {
             "expected near-monochrome at 0% dopamine, got {:?}",
             px
         );
+    }
+
+    #[test]
+    fn dementia_save_preserves_user_baseline_and_explicit_edits() {
+        let mut cfg = AppConfig {
+            lang: Lang::Ru,
+            theme: "nordic_slate".into(),
+            dementia_mode: true,
+            ..Default::default()
+        };
+        let mut fun = FunModesState::from_config(&cfg);
+        // Simulate Dementia scrambling language and theme temporarily
+        cfg.lang = Lang::En;
+        cfg.theme = "amber_carbon".into();
+
+        // Saving while Dementia is active must keep the user's real baseline
+        let saved = fun.config_for_save(&cfg);
+        assert_eq!(saved.lang, Lang::Ru);
+        assert_eq!(saved.theme, "nordic_slate");
+        assert!(saved.dementia_mode);
+
+        // Explicit manual theme change updates the saved baseline without leaking scrambled lang
+        cfg.theme = "oled_black".into();
+        fun.note_user_theme(&cfg.theme);
+        let saved_after_edit = fun.config_for_save(&cfg);
+        assert_eq!(saved_after_edit.theme, "oled_black");
+        assert_eq!(saved_after_edit.lang, Lang::Ru);
+
+        // Turning Dementia OFF restores user's baseline including the deliberate theme pick
+        cfg.dementia_mode = false;
+        fun.on_dementia_toggled(&mut cfg);
+        assert_eq!(cfg.lang, Lang::Ru);
+        assert_eq!(cfg.theme, "oled_black");
     }
 }

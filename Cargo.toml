@@ -1,6 +1,6 @@
 [package]
 name = "cachyboost-rs"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2021"
 rust-version = "1.78"
 description = "Ultra-low-RAM native HiDPI Linux & Windows Performance Control Center in pure Rust"
@@ -25,6 +25,7 @@ windows-sys = { version = "0.59", features = [
     "Wdk_System_SystemInformation",
     "Wdk_Graphics_Direct3D",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",

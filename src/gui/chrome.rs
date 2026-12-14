@@ -10,6 +10,25 @@ use super::state::{AppUiState, Page, RenderCtx};
 pub const SIDEBAR_W: f32 = 218.0;
 pub const HEADER_H: f32 = 54.0;
 
+pub(crate) fn sidebar_nav_metrics(h: f32, dopamine_pit: bool) -> (f32, f32, f32) {
+    let start_y = if dopamine_pit && h < 660.0 { 52.0 } else { 60.0 };
+    let gap = if dopamine_pit && h < 680.0 { 2.0 } else { 3.0 };
+    let reserved = if dopamine_pit {
+        let min_pit = if h < 640.0 { 86.0 } else { crate::fun_modes::PIT_HEIGHT };
+        min_pit + 10.0
+    } else {
+        0.0
+    };
+    let avail = (h - start_y - 90.0 - reserved).max(14.0 * 19.0);
+    let item_h = (avail / Page::ALL.len() as f32 - gap).clamp(19.0, 34.0);
+    (start_y, item_h, gap)
+}
+
+pub(crate) fn sidebar_nav_bottom(h: f32, dopamine_pit: bool) -> f32 {
+    let (start_y, item_h, gap) = sidebar_nav_metrics(h, dopamine_pit);
+    start_y + Page::ALL.len() as f32 * (item_h + gap) - gap
+}
+
 pub fn render_sidebar(c: &mut UiCanvas<'_>, state: &AppUiState, ctx: &RenderCtx<'_>) {
     let p = c.palette;
     let h = c.height();
@@ -49,35 +68,29 @@ pub fn render_sidebar(c: &mut UiCanvas<'_>, state: &AppUiState, ctx: &RenderCtx<
     c.draw_text(tagline, 56.0, 31.0, 10.0, true, p.accent_secondary);
 
     let lang = ctx.lang();
-    let mut y = 60.0;
-    let gap = 3.0;
-    let reserved = if ctx.cfg.dopamine_pit {
-        crate::fun_modes::PIT_HEIGHT + 8.0
-    } else {
-        0.0
-    };
-    let item_h = ((h - 150.0 - reserved) / Page::ALL.len() as f32 - gap).clamp(23.0, 34.0);
+    let (mut y, item_h, gap) = sidebar_nav_metrics(h, ctx.cfg.dopamine_pit);
     let rad = c.btn_radius();
+    let font_px = if item_h < 22.0 { 11.5 } else { 12.5 };
 
     for page in Page::navigation() {
         let r = UiRect::new(12.0, y, SIDEBAR_W - 24.0, item_h);
         let active = state.page == page;
         let hov = c.hovered(r);
         let icon_y = r.y + (item_h - 14.0) * 0.5;
-        let text_y = r.y + (item_h - 13.0) * 0.5 - 1.0;
+        let text_y = r.y + (item_h - font_px) * 0.5 - 1.0;
         let label = page.nav_label(lang);
 
         if active {
             c.fill_rounded_rect(r, rad, p.accent_primary);
             c.draw_nav_icon(page, r.x + 11.0, icon_y, p.primary_fg);
-            c.draw_text_clipped(label, (r.x + 33.0, text_y), 12.5, true, p.primary_fg, r.w - 39.0);
+            c.draw_text_clipped(label, (r.x + 33.0, text_y), font_px, true, p.primary_fg, r.w - 39.0);
         } else {
             if hov {
                 c.fill_rounded_rect(r, rad, sb_hover);
             }
             let icon_col = if hov { p.accent_primary } else { sb_muted };
             c.draw_nav_icon(page, r.x + 11.0, icon_y, icon_col);
-            c.draw_text_clipped(label, (r.x + 33.0, text_y), 12.5, false, sb_fg, r.w - 39.0);
+            c.draw_text_clipped(label, (r.x + 33.0, text_y), font_px, false, sb_fg, r.w - 39.0);
         }
         c.register_hit(r, Action::Nav(page));
         y += item_h + gap;
@@ -265,7 +278,7 @@ pub fn render_header(c: &mut UiCanvas<'_>, state: &AppUiState, ctx: &RenderCtx<'
     let pill = UiRect::new(rec_r.x - total_w - 10.0, 13.0, total_w, 28.0);
     // Reserve room for the actual telemetry width, including long temperatures and REC.
     let (title, base_sub) = state.page.title_and_subtitle(ctx.lang());
-    let text_w = pill.x - SIDEBAR_W - 30.0;
+    let text_w = (pill.x - SIDEBAR_W - 30.0).max(48.0);
     let subtitle = if ctx.cfg.dementia_mode {
         state.fun.dementia_confused_subtitle.unwrap_or(base_sub)
     } else if state.page == Page::Monitor && c.measure(base_sub, 11.5, false) > text_w {
@@ -405,38 +418,49 @@ pub fn render_mini_hud(c: &mut UiCanvas<'_>, ctx: &RenderCtx<'_>) {
         p.accent_secondary,
     );
 
-    // Column 3: Net + Fan + Expand button
+    // Column 3: Net + Fan + Minimize & Expand buttons
     let c3x = card.x + 292.0;
+    let c3_w = (card.x + card.w - c3x - 10.0).max(80.0);
     c.draw_line(c3x - 10.0, card.y + 14.0, c3x - 10.0, card.y + card.h - 14.0, div_col, 1.0);
     c.draw_text("NET", c3x, card.y + 11.0, 10.5, true, p.text_muted);
+
+    let full_btn = UiRect::new(card.x + card.w - 58.0, card.y + 8.0, 48.0, 20.0);
+    let min_btn = UiRect::new(full_btn.x - 28.0, card.y + 8.0, 22.0, 20.0);
+    c.draw_button(min_btn, "-", ButtonStyle::Normal, Some(Action::MinimizeWindow));
+    c.draw_button(full_btn, "Full", ButtonStyle::Primary, Some(Action::ToggleMiniHud));
+
     c.draw_text_clipped(
         &format!("RX {}", fmt_rate(f.net.rx_bps)),
-        (c3x, card.y + 27.0),
+        (c3x, card.y + 32.0),
         11.0,
         false,
         p.accent_secondary,
-        128.0,
+        c3_w,
     );
     c.draw_text_clipped(
         &format!("TX {}", fmt_rate(f.net.tx_bps)),
-        (c3x, card.y + 43.0),
+        (c3x, card.y + 48.0),
         11.0,
         false,
         p.text_secondary,
-        128.0,
+        c3_w,
     );
     if let Some((_, rpm)) = f.system.fans.first() {
-        c.draw_text(&format!("Fan: {} RPM", rpm), c3x, card.y + 60.0, 10.5, false, p.text_muted);
+        c.draw_text_clipped(
+            &format!("Fan: {} RPM", rpm),
+            (c3x, card.y + 64.0),
+            10.5,
+            false,
+            p.text_muted,
+            c3_w,
+        );
     } else {
-        c.draw_text(&f.cpu.sched_ext, c3x, card.y + 60.0, 10.5, false, p.text_muted);
+        c.draw_text_clipped(&f.cpu.sched_ext, (c3x, card.y + 64.0), 10.5, false, p.text_muted, c3_w);
     }
-
-    let btn = UiRect::new(card.x + card.w - 60.0, card.y + 10.0, 50.0, 22.0);
-    c.draw_button(btn, "Full", ButtonStyle::Primary, Some(Action::ToggleMiniHud));
     c.draw_text(
         ctx.tr("Drag bg", "Тяни за фон"),
         card.x + card.w - 64.0,
-        card.y + card.h - 18.0,
+        card.y + card.h - 17.0,
         9.5,
         false,
         p.text_muted,

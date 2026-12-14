@@ -2,8 +2,8 @@
 //! Renders directly in BGRA into softbuffer's `XRGB8888` surface (zero extra framebuffer copy).
 
 use tiny_skia::{
-    BlendMode, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder,
-    PixmapMut, Point, Rect as SkRect, SpreadMode, Stroke, Transform,
+    BlendMode, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path,
+    PathBuilder, PixmapMut, Point, Rect as SkRect, SpreadMode, Stroke, Transform,
 };
 
 use crate::config::{CornerStyle, SurfaceStyle};
@@ -28,6 +28,16 @@ impl UiRect {
 
     pub fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+
+    pub fn intersect(&self, other: Self) -> Option<Self> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.w).min(other.x + other.w);
+        let y1 = (self.y + self.h).min(other.y + other.h);
+        let w = x1 - x0;
+        let h = y1 - y0;
+        (w > 0.5 && h > 0.5).then_some(Self::new(x0, y0, w, h))
     }
 }
 
@@ -100,6 +110,8 @@ pub struct UiCanvas<'a> {
     pub mouse_y: f32,
     pub hitboxes: &'a mut Vec<(UiRect, Action)>,
     pub chart_rects: &'a mut Vec<UiRect>,
+    pub clip_rect: Option<UiRect>,
+    pub clip_mask: Option<Mask>,
 }
 
 impl<'a> UiCanvas<'a> {
@@ -138,12 +150,43 @@ impl<'a> UiCanvas<'a> {
         self.surface_style.is_flat()
     }
 
+    pub fn set_clip(&mut self, rect: UiRect) {
+        self.clip_rect = Some(rect);
+        let Some(sk) = SkRect::from_xywh(rect.x, rect.y, rect.w.max(0.1), rect.h.max(0.1)) else {
+            self.clip_mask = None;
+            return;
+        };
+        let path = PathBuilder::from_rect(sk);
+        let mut mask = Mask::new(self.pixmap.width(), self.pixmap.height());
+        if let Some(m) = mask.as_mut() {
+            m.fill_path(&path, FillRule::Winding, false, self.tx());
+        }
+        self.clip_mask = mask;
+    }
+
+    pub fn clear_clip(&mut self) {
+        self.clip_rect = None;
+        self.clip_mask = None;
+    }
+
     pub fn hovered(&self, r: UiRect) -> bool {
+        if let Some(clip) = self.clip_rect {
+            if !clip.contains(self.mouse_x, self.mouse_y) {
+                return false;
+            }
+        }
         r.contains(self.mouse_x, self.mouse_y)
     }
 
     pub fn register_hit(&mut self, r: UiRect, action: Action) {
-        self.hitboxes.push((r, action));
+        let clipped = match self.clip_rect {
+            Some(clip) => match r.intersect(clip) {
+                Some(inter) => inter,
+                None => return,
+            },
+            None => r,
+        };
+        self.hitboxes.push((clipped, action));
     }
 
     pub fn fill_rect(&mut self, r: UiRect, color: Rgba) {
@@ -161,7 +204,7 @@ impl<'a> UiCanvas<'a> {
         };
         paint.set_color(color.skia_bgra());
         let tx = self.tx();
-        self.pixmap.fill_rect(sk, &paint, tx, None);
+        self.pixmap.fill_rect(sk, &paint, tx, self.clip_mask.as_ref());
     }
 
     pub fn fill_rounded_rect(&mut self, r: UiRect, radius: f32, color: Rgba) {
@@ -179,7 +222,8 @@ impl<'a> UiCanvas<'a> {
         };
         paint.set_color(color.skia_bgra());
         let tx = self.tx();
-        self.pixmap.fill_path(&path, &paint, FillRule::Winding, tx, None);
+        self.pixmap
+            .fill_path(&path, &paint, FillRule::Winding, tx, self.clip_mask.as_ref());
     }
 
     pub fn stroke_rounded_rect(&mut self, r: UiRect, radius: f32, color: Rgba, width: f32) {
@@ -196,7 +240,8 @@ impl<'a> UiCanvas<'a> {
             ..Stroke::default()
         };
         let tx = self.tx();
-        self.pixmap.stroke_path(&path, &paint, &stroke, tx, None);
+        self.pixmap
+            .stroke_path(&path, &paint, &stroke, tx, self.clip_mask.as_ref());
     }
 
     pub fn draw_line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, color: Rgba, width: f32) {
@@ -215,7 +260,8 @@ impl<'a> UiCanvas<'a> {
             ..Stroke::default()
         };
         let tx = self.tx();
-        self.pixmap.stroke_path(&path, &paint, &stroke, tx, None);
+        self.pixmap
+            .stroke_path(&path, &paint, &stroke, tx, self.clip_mask.as_ref());
     }
 
     pub fn draw_circle(&mut self, cx: f32, cy: f32, rad: f32, color: Rgba) {
@@ -228,7 +274,8 @@ impl<'a> UiCanvas<'a> {
         };
         paint.set_color(color.skia_bgra());
         let tx = self.tx();
-        self.pixmap.fill_path(&path, &paint, FillRule::Winding, tx, None);
+        self.pixmap
+            .fill_path(&path, &paint, FillRule::Winding, tx, self.clip_mask.as_ref());
     }
 
     pub fn stroke_circle(&mut self, cx: f32, cy: f32, rad: f32, color: Rgba, width: f32) {
@@ -245,7 +292,8 @@ impl<'a> UiCanvas<'a> {
             ..Stroke::default()
         };
         let tx = self.tx();
-        self.pixmap.stroke_path(&path, &paint, &stroke, tx, None);
+        self.pixmap
+            .stroke_path(&path, &paint, &stroke, tx, self.clip_mask.as_ref());
     }
 
     pub fn draw_segmented_bar(&mut self, r: UiRect, segments: &[(f32, Rgba)]) {
@@ -603,6 +651,15 @@ impl<'a> UiCanvas<'a> {
         let baseline = (y + px * 0.84) * s;
         let pw = self.pixmap.width() as i32;
         let ph = self.pixmap.height() as i32;
+        let (min_x_px, max_x_px, min_y_px, max_y_px) = match self.clip_rect {
+            Some(cl) => (
+                (cl.x * s).floor().clamp(0.0, pw as f32) as i32,
+                ((cl.x + cl.w) * s).ceil().clamp(0.0, pw as f32) as i32,
+                (cl.y * s).floor().clamp(0.0, ph as f32) as i32,
+                ((cl.y + cl.h) * s).ceil().clamp(0.0, ph as f32) as i32,
+            ),
+            None => (0, pw, 0, ph),
+        };
         let dst = self.pixmap.data_mut();
         // BGRA byte order matching softbuffer XRGB8888 (little-endian u32).
         let (cb, cg, cr, ca) = (color.2 as u32, color.1 as u32, color.0 as u32, color.3 as u32);
@@ -627,10 +684,10 @@ impl<'a> UiCanvas<'a> {
                 let gh = m.height as i32;
 
                 // Pre-clip glyph rectangle outside pixel loop to avoid per-pixel bounds checks.
-                let row_start = (-gy0).max(0) as usize;
-                let row_end = (ph - gy0).clamp(0, gh) as usize;
-                let col_start = (-gx0).max(0) as usize;
-                let col_end = (pw - gx0).clamp(0, gw) as usize;
+                let row_start = (min_y_px - gy0).clamp(0, gh) as usize;
+                let row_end = (max_y_px - gy0).clamp(0, gh) as usize;
+                let col_start = (min_x_px - gx0).clamp(0, gw) as usize;
+                let col_end = (max_x_px - gx0).clamp(0, gw) as usize;
 
                 if row_start < row_end && col_start < col_end {
                     let stride = (pw as usize) * 4;

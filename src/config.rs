@@ -206,6 +206,10 @@ impl ChartWindow {
 pub const MIN_POLL_MS: u64 = 250;
 pub const MAX_POLL_MS: u64 = 5000;
 pub const POLL_PRESETS: [u64; 4] = [MIN_POLL_MS, 500, 1000, 2000];
+pub const MIN_WIN_W: u32 = 940;
+pub const MIN_WIN_H: u32 = 580;
+pub const MAX_WIN_W: u32 = 2400;
+pub const MAX_WIN_H: u32 = 1600;
 
 pub fn poll_label(ms: u64, lang: Lang) -> String {
     if ms % 1000 == 0 {
@@ -269,6 +273,14 @@ fn detect_lang() -> Lang {
             if low.starts_with("en") {
                 return Lang::En;
             }
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Primary language ID 0x19 = LANG_RUSSIAN (Win32 MAKELANGID).
+        let lang_id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
+        if (lang_id & 0x03FF) == 0x0019 {
+            return Lang::Ru;
         }
     }
     Lang::En
@@ -340,10 +352,10 @@ impl AppConfig {
             cfg.dopamine_pit = v;
         }
         if let Some(v) = extract_u64(txt, "win_w") {
-            cfg.win_w = (v as u32).clamp(1020, 2400);
+            cfg.win_w = (v as u32).clamp(MIN_WIN_W, MAX_WIN_W);
         }
         if let Some(v) = extract_u64(txt, "win_h") {
-            cfg.win_h = (v as u32).clamp(660, 1600);
+            cfg.win_h = (v as u32).clamp(MIN_WIN_H, MAX_WIN_H);
         }
         // Security invariant: always launch in read-only monitoring mode.
         cfg.safe_mode = true;
@@ -387,8 +399,8 @@ impl AppConfig {
             auto = self.robux_auto,
             dementia = self.dementia_mode,
             dopamine = self.dopamine_pit,
-            w = self.win_w.clamp(1020, 2400),
-            h = self.win_h.clamp(660, 1600),
+            w = self.win_w.clamp(MIN_WIN_W, MAX_WIN_W),
+            h = self.win_h.clamp(MIN_WIN_H, MAX_WIN_H),
         )
     }
 

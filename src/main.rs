@@ -659,4 +659,18 @@ mod tests {
         assert!(parse_cli(&["--screenshot".into()]).is_err());
         assert!(parse_cli(&["--screenshot".into(), "/tmp/bad.sh".into()]).is_err());
     }
+
+    #[test]
+    fn rapid_atomic_writes_overwrite_cleanly() {
+        let dir = env::temp_dir().join(format!("cachyboost_atomic_test_{}", std::process::id()));
+        let target = dir.join("settings.json");
+        for i in 0..20 {
+            let body = format!("{{\"iter\": {i}}}\n");
+            security::write_private_file_atomic(&target, body.as_bytes())
+                .expect("atomic overwrite should never collide");
+        }
+        let final_txt = std::fs::read_to_string(&target).expect("read final file");
+        assert_eq!(final_txt, "{\"iter\": 19}\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

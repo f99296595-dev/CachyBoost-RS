@@ -408,6 +408,9 @@ pub struct AppUiState {
     pub palette_selected: usize,
     // Chaos / Fun Modes
     pub fun: FunModesState,
+    // Settings vertical scroll (for compact / high-DPI laptop screens)
+    pub settings_scroll: f32,
+    pub settings_max_scroll: f32,
     // Toast
     pub status_toast: Option<String>,
 }
@@ -449,6 +452,8 @@ impl Default for AppUiState {
             palette_query: String::new(),
             palette_selected: 0,
             fun: FunModesState::default(),
+            settings_scroll: 0.0,
+            settings_max_scroll: 0.0,
             status_toast: None,
         }
     }

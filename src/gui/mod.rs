@@ -32,7 +32,7 @@ use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::platform::x11::WindowAttributesExtX11;
 use winit::window::{Window, WindowId, WindowLevel};
 
-use crate::config::{AppConfig, SurfaceStyle};
+use crate::config::{AppConfig, SurfaceStyle, MAX_WIN_H, MAX_WIN_W, MIN_WIN_H, MIN_WIN_W};
 use crate::desktop::build_window_icon;
 use crate::fun_modes::{apply_dopamine_postprocess, render_dopamine_overlay, FunModesState};
 use crate::gaming::{probe_gaming_ecosystem, GamingEcosystem};
@@ -141,6 +141,8 @@ pub fn render_screenshot(
             mouse_y: -100.0,
             hitboxes: &mut hitboxes,
             chart_rects: &mut chart_rects,
+            clip_rect: None,
+            clip_mask: None,
         };
         let ctx = RenderCtx {
             cfg: &cfg,
@@ -166,6 +168,8 @@ pub fn render_screenshot(
             mouse_y: -100.0,
             hitboxes: &mut hitboxes,
             chart_rects: &mut chart_rects,
+            clip_rect: None,
+            clip_mask: None,
         };
         render_dopamine_overlay(&mut over, &state, cfg.lang);
     }
@@ -200,8 +204,12 @@ pub(super) struct GuiApp {
     pub(super) last_hovered_hit: Option<usize>,
     was_in_chart: bool,
     last_hover_redraw: Instant,
-    surface_size: (u32, u32),
-    occluded: bool,
+    pub(super) surface_size: (u32, u32),
+    pub(super) occluded: bool,
+    pub(super) minimized: bool,
+    pub(super) was_maximized_before_hud: bool,
+    pub(super) desktop_busy: bool,
+    surface_recovery_attempted: bool,
     mouse_x: f32,
     mouse_y: f32,
     pub(super) modifiers: Modifiers,
@@ -212,7 +220,7 @@ pub(super) struct GuiApp {
     rx: Receiver<WorkerMsg>,
 
     pub(super) window: Option<Arc<Window>>,
-    _context: Option<Context<Arc<Window>>>,
+    context: Option<Context<Arc<Window>>>,
     surface: Option<Surface<Arc<Window>, Arc<Window>>>,
 }
 
@@ -257,6 +265,10 @@ impl GuiApp {
             last_hover_redraw: Instant::now(),
             surface_size: (0, 0),
             occluded: false,
+            minimized: false,
+            was_maximized_before_hud: false,
+            desktop_busy: false,
+            surface_recovery_attempted: false,
             mouse_x: -100.0,
             mouse_y: -100.0,
             modifiers: Modifiers::default(),
@@ -265,7 +277,7 @@ impl GuiApp {
             tx,
             rx,
             window: None,
-            _context: None,
+            context: None,
             surface: None,
         }
     }
@@ -273,6 +285,89 @@ impl GuiApp {
     pub(super) fn request_redraw(&self) {
         if let Some(w) = &self.window {
             w.request_redraw();
+        }
+    }
+
+    /// Persist configuration safely (never leaking temporary Dementia glitches onto disk).
+    pub(super) fn save_config(&self) {
+        self.state.fun.config_for_save(&self.cfg).save();
+    }
+
+    pub(super) fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(rec) = self.recorder.take() {
+            let _ = rec.stop();
+        }
+        if self.win_size_dirty {
+            self.save_config();
+            self.win_size_dirty = false;
+        }
+        event_loop.exit();
+    }
+
+    /// Clamp the normal window dimensions to the active monitor's logical work area so
+    /// high-DPI screens (e.g. 1920x1080 @ 150% = 1280x720) never spawn behind the taskbar.
+    pub(super) fn clamped_normal_size(&self) -> (f64, f64) {
+        let mut w = self.cfg.win_w.clamp(MIN_WIN_W, MAX_WIN_W) as f64;
+        let mut h = self.cfg.win_h.clamp(MIN_WIN_H, MAX_WIN_H) as f64;
+        if let Some(mon) = self
+            .window
+            .as_ref()
+            .and_then(|win| win.current_monitor().or_else(|| win.primary_monitor()))
+        {
+            let sf = mon.scale_factor().max(1.0);
+            let mon_w = mon.size().width as f64 / sf;
+            let mon_h = mon.size().height as f64 / sf;
+            if mon_w > 400.0 && mon_h > 300.0 {
+                let max_w = (mon_w - 40.0).max(MIN_WIN_W as f64);
+                let max_h = (mon_h - 88.0).max(MIN_WIN_H as f64);
+                w = w.min(max_w);
+                h = h.min(max_h);
+            }
+        }
+        (w, h)
+    }
+
+    /// Pure resize/minimize state transition (unit-tested for Win32 minimize/restore/maximize).
+    pub(super) fn handle_window_resize(
+        &mut self,
+        width: u32,
+        height: u32,
+        sf: f64,
+        is_minimized: bool,
+        is_maximized: bool,
+    ) -> bool {
+        if width <= 1 || height <= 1 || is_minimized {
+            self.minimized = true;
+            self.surface_size = (0, 0);
+            self.last_hovered_hit = None;
+            return false;
+        }
+        let was_hidden = self.minimized || self.occluded;
+        self.minimized = false;
+        self.occluded = false;
+        self.surface_recovery_attempted = false;
+        if was_hidden {
+            self.surface_size = (0, 0);
+            self.last_hovered_hit = None;
+        }
+        if !self.state.mini_hud && !is_maximized && width > 100 && height > 100 {
+            let scale = sf.max(1.0);
+            let lw = (width as f64 / scale).round() as u32;
+            let lh = (height as f64 / scale).round() as u32;
+            if lw >= MIN_WIN_W && lh >= MIN_WIN_H {
+                self.cfg.win_w = lw.clamp(MIN_WIN_W, MAX_WIN_W);
+                self.cfg.win_h = lh.clamp(MIN_WIN_H, MAX_WIN_H);
+                self.win_size_dirty = true;
+            }
+        }
+        true
+    }
+
+    fn recreate_surface(&mut self) {
+        self.surface = None;
+        self.surface_size = (0, 0);
+        if let (Some(ctx), Some(win)) = (self.context.as_ref(), self.window.as_ref()) {
+            self.surface = Surface::new(ctx, win.clone()).ok();
         }
     }
 
@@ -416,6 +511,11 @@ impl GuiApp {
                         self.spawn_probe_integrations();
                     }
                 }
+                WorkerMsg::DesktopEntry(installed, msg) => {
+                    self.desktop_busy = false;
+                    self.state.desktop_installed = installed;
+                    self.set_toast(msg);
+                }
                 _ => {}
             }
         }
@@ -429,27 +529,50 @@ impl GuiApp {
 
     fn redraw(&mut self) {
         let Some(window) = self.window.as_ref() else { return };
-        let Some(surface) = self.surface.as_mut() else { return };
-
+        if window.is_minimized() == Some(true) {
+            self.minimized = true;
+            self.surface_size = (0, 0);
+            return;
+        }
         let phys = window.inner_size();
         let (pw, ph) = (phys.width, phys.height);
         if pw <= 1 || ph <= 1 {
+            self.minimized = true;
+            self.surface_size = (0, 0);
             return;
         }
         let sf = (window.scale_factor() as f32).clamp(1.0, 3.0);
+
+        if self.surface.is_none() {
+            self.recreate_surface();
+        }
+        let Some(surface) = self.surface.as_mut() else { return };
 
         if (pw, ph) != self.surface_size {
             let (Some(nw), Some(nh)) = (NonZeroU32::new(pw), NonZeroU32::new(ph)) else {
                 return;
             };
             if surface.resize(nw, nh).is_err() {
+                self.recreate_surface();
+                if !self.surface_recovery_attempted {
+                    self.surface_recovery_attempted = true;
+                    self.request_redraw();
+                }
                 return;
             }
             self.surface_size = (pw, ph);
         }
 
-        let Ok(mut buffer) = surface.buffer_mut() else { return };
+        let Ok(mut buffer) = surface.buffer_mut() else {
+            self.recreate_surface();
+            if !self.surface_recovery_attempted {
+                self.surface_recovery_attempted = true;
+                self.request_redraw();
+            }
+            return;
+        };
         if buffer.len() < (pw as usize) * (ph as usize) {
+            self.surface_size = (0, 0);
             return;
         }
 
@@ -482,6 +605,8 @@ impl GuiApp {
                 mouse_y: self.mouse_y,
                 hitboxes: &mut self.hitboxes,
                 chart_rects: &mut self.chart_rects,
+                clip_rect: None,
+                clip_mask: None,
             };
             let ctx = RenderCtx {
                 cfg: &self.cfg,
@@ -508,12 +633,22 @@ impl GuiApp {
                     mouse_y: self.mouse_y,
                     hitboxes: &mut self.hitboxes,
                     chart_rects: &mut self.chart_rects,
+                    clip_rect: None,
+                    clip_mask: None,
                 };
                 render_dopamine_overlay(&mut over, &self.state, self.cfg.lang);
             }
         }
 
-        let _ = buffer.present();
+        if buffer.present().is_err() {
+            self.recreate_surface();
+            if !self.surface_recovery_attempted {
+                self.surface_recovery_attempted = true;
+                self.request_redraw();
+            }
+            return;
+        }
+        self.surface_recovery_attempted = false;
     }
 
     fn handle_mouse_move(&mut self, phys_x: f64, phys_y: f64) {
@@ -559,6 +694,23 @@ impl GuiApp {
             MouseScrollDelta::LineDelta(_, y) => y,
             MouseScrollDelta::PixelDelta(pos) => (pos.y / 24.0) as f32,
         };
+        if self.state.page == Page::Settings {
+            if self.state.settings_max_scroll > 0.0 {
+                let next = if dy < 0.0 {
+                    self.state.settings_scroll + 44.0
+                } else if dy > 0.0 {
+                    self.state.settings_scroll - 44.0
+                } else {
+                    return;
+                };
+                let clamped = next.clamp(0.0, self.state.settings_max_scroll);
+                if (clamped - self.state.settings_scroll).abs() > 0.1 {
+                    self.state.settings_scroll = clamped;
+                    self.request_redraw();
+                }
+            }
+            return;
+        }
         let (target, step) = match self.state.page {
             Page::Processes => (&mut self.state.proc_scroll, 3usize),
             Page::Gaming => (&mut self.state.gaming_games_scroll, 2usize),
@@ -595,7 +747,7 @@ impl ApplicationHandler for GuiApp {
             .with_min_inner_size(if self.state.mini_hud {
                 LogicalSize::new(380.0, 96.0)
             } else {
-                LogicalSize::new(1020.0, 660.0)
+                LogicalSize::new(MIN_WIN_W as f64, MIN_WIN_H as f64)
             });
         #[cfg(unix)]
         {
@@ -613,13 +765,21 @@ impl ApplicationHandler for GuiApp {
         );
         let context = Context::new(window.clone()).expect("Failed to create softbuffer context");
         let surface = Surface::new(&context, window.clone()).expect("Failed to create surface");
-        window.request_redraw();
 
         self.window = Some(window);
-        self._context = Some(context);
+        self.context = Some(context);
         self.surface = Some(surface);
+        if !self.state.mini_hud {
+            let (cw, ch) = self.clamped_normal_size();
+            if cw < self.cfg.win_w as f64 || ch < self.cfg.win_h as f64 {
+                if let Some(w) = &self.window {
+                    let _ = w.request_inner_size(LogicalSize::new(cw, ch));
+                }
+            }
+        }
         #[cfg(windows)]
         self.sync_win32_window_theme();
+        self.request_redraw();
         crate::security::trim_heap();
     }
 
@@ -630,38 +790,73 @@ impl ApplicationHandler for GuiApp {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => {
-                if let Some(rec) = self.recorder.take() {
-                    let _ = rec.stop();
-                }
-                if self.win_size_dirty {
-                    self.cfg.save();
-                }
-                event_loop.exit();
-            }
+            WindowEvent::CloseRequested => self.shutdown(event_loop),
             WindowEvent::Resized(new_size) => {
-                if !self.state.mini_hud && new_size.width > 100 && new_size.height > 100 {
-                    let sf = self.window.as_ref().map(|w| w.scale_factor()).unwrap_or(1.0).max(1.0);
-                    let lw = (new_size.width as f64 / sf).round() as u32;
-                    let lh = (new_size.height as f64 / sf).round() as u32;
-                    if lw >= 1020 && lh >= 660 {
-                        self.cfg.win_w = lw.clamp(1020, 2400);
-                        self.cfg.win_h = lh.clamp(660, 1600);
-                        self.win_size_dirty = true;
+                let (sf, is_min, is_max) = self
+                    .window
+                    .as_ref()
+                    .map(|w| {
+                        (
+                            w.scale_factor(),
+                            w.is_minimized().unwrap_or(false),
+                            w.is_maximized(),
+                        )
+                    })
+                    .unwrap_or((1.0, false, false));
+                let was_hidden = self.minimized || self.occluded;
+                if self.handle_window_resize(new_size.width, new_size.height, sf, is_min, is_max) {
+                    #[cfg(windows)]
+                    if was_hidden {
+                        self.sync_win32_window_theme();
                     }
-                }
-                if !self.occluded {
+                    #[cfg(unix)]
+                    let _ = was_hidden;
                     self.request_redraw();
                 }
             }
+            WindowEvent::Focused(focused) => {
+                if focused {
+                    let (size, is_min) = self
+                        .window
+                        .as_ref()
+                        .map(|w| (w.inner_size(), w.is_minimized().unwrap_or(false)))
+                        .unwrap_or((winit::dpi::PhysicalSize::new(0, 0), true));
+                    if size.width > 1 && size.height > 1 && !is_min {
+                        let was_hidden = self.minimized || self.occluded;
+                        self.minimized = false;
+                        self.occluded = false;
+                        self.surface_recovery_attempted = false;
+                        if was_hidden {
+                            self.surface_size = (0, 0);
+                            self.last_hovered_hit = None;
+                            #[cfg(windows)]
+                            self.sync_win32_window_theme();
+                        }
+                        self.request_redraw();
+                    }
+                }
+            }
             WindowEvent::ScaleFactorChanged { .. } => {
-                if !self.occluded {
+                self.surface_size = (0, 0);
+                self.surface_recovery_attempted = false;
+                if !self.occluded && !self.minimized {
                     self.request_redraw();
                 }
             }
             WindowEvent::Occluded(occ) => {
                 self.occluded = occ;
-                if !occ {
+                if occ {
+                    self.surface_size = (0, 0);
+                } else if !self
+                    .window
+                    .as_ref()
+                    .and_then(|w| w.is_minimized())
+                    .unwrap_or(false)
+                {
+                    self.minimized = false;
+                    self.surface_recovery_attempted = false;
+                    #[cfg(windows)]
+                    self.sync_win32_window_theme();
                     self.request_redraw();
                 }
             }
@@ -745,27 +940,30 @@ impl ApplicationHandler for GuiApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let visible = !self.occluded && !self.minimized;
         let mut need_redraw = self.poll_workers();
         if self.cfg.robux_auto && self.state.robux.feed.due(robux::now_secs()) {
             self.refresh_robux();
             need_redraw |= self.state.page == Page::Robux;
         }
-        if let Some((msg, chrome_changed)) = self.state.fun.tick_dementia(
-            &mut self.cfg,
-            &mut self.state.page,
-            &mut self.state.search_query,
-        ) {
-            self.set_toast(msg);
-            #[cfg(windows)]
-            if chrome_changed {
-                self.sync_win32_window_theme();
+        if visible {
+            if let Some((msg, chrome_changed)) = self.state.fun.tick_dementia(
+                &mut self.cfg,
+                &mut self.state.page,
+                &mut self.state.search_query,
+            ) {
+                self.set_toast(msg);
+                #[cfg(windows)]
+                if chrome_changed {
+                    self.sync_win32_window_theme();
+                }
+                #[cfg(unix)]
+                let _ = chrome_changed;
+                need_redraw = true;
             }
-            #[cfg(unix)]
-            let _ = chrome_changed;
-            need_redraw = true;
-        }
-        if self.state.fun.tick_dopamine(self.cfg.dopamine_pit) && !self.state.mini_hud {
-            need_redraw = true;
+            if self.state.fun.tick_dopamine(self.cfg.dopamine_pit) && !self.state.mini_hud {
+                need_redraw = true;
+            }
         }
         let poll = self.cfg.poll_interval();
         if self.last_tick.elapsed() >= poll {
@@ -781,21 +979,22 @@ impl ApplicationHandler for GuiApp {
                 self.cfg.lang,
                 self.cfg.temp_unit,
             );
-            if self.state.page == Page::Processes && !self.state.mini_hud && !self.state.proc_paused
-            {
-                self.procs = self.proc_scanner.scan();
-            }
-            if self.state.page == Page::Diagnostics && !self.state.mini_hud {
-                self.state.hwmon_sensors = read_hwmon_sensors(self.cfg.temp_unit, &self.frame);
+            if visible && !self.state.mini_hud {
+                if self.state.page == Page::Processes && !self.state.proc_paused {
+                    self.procs = self.proc_scanner.scan();
+                }
+                if self.state.page == Page::Diagnostics {
+                    self.state.hwmon_sensors = read_hwmon_sensors(self.cfg.temp_unit, &self.frame);
+                }
             }
             need_redraw = true;
         }
-        if need_redraw && !self.occluded {
+        if need_redraw && visible {
             self.request_redraw();
         }
         let next = self.last_tick + poll;
-        let wake = if self.state.fun.is_dopamine_animating(self.cfg.dopamine_pit)
-            && !self.occluded
+        let wake = if visible
+            && self.state.fun.is_dopamine_animating(self.cfg.dopamine_pit)
             && !self.state.mini_hud
         {
             Instant::now() + Duration::from_millis(33)
@@ -812,4 +1011,172 @@ pub fn run_gui(cfg: AppConfig, page: Page, start_hud: bool) {
     let event_loop = EventLoop::new().expect("Failed to create Wayland/X11 event loop");
     let mut app = GuiApp::new(cfg, page, start_hud);
     event_loop.run_app(&mut app).expect("Event loop error");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Lang;
+
+    #[test]
+    fn minimize_restore_and_maximize_preserve_saved_size_and_reset_surface() {
+        let mut app = GuiApp::new(AppConfig::default(), Page::Settings, false);
+        app.cfg.win_w = 1280;
+        app.cfg.win_h = 800;
+        app.surface_size = (1280, 800);
+        app.last_hovered_hit = Some(3);
+
+        // Win32 minimize sends Resized(0, 0)
+        assert!(!app.handle_window_resize(0, 0, 1.0, true, false));
+        assert!(app.minimized);
+        assert_eq!(app.surface_size, (0, 0));
+        assert!(app.last_hovered_hit.is_none());
+        assert_eq!((app.cfg.win_w, app.cfg.win_h), (1280, 800));
+        assert!(!app.win_size_dirty);
+
+        // Even if Occluded got stuck true while minimized, restoring must clear BOTH flags
+        app.occluded = true;
+        assert!(app.handle_window_resize(1280, 800, 1.0, false, false));
+        assert!(!app.minimized);
+        assert!(!app.occluded);
+        assert_eq!(app.surface_size, (0, 0));
+
+        // Maximizing must NOT overwrite the user's restored window dimensions
+        app.win_size_dirty = false;
+        assert!(app.handle_window_resize(1920, 1040, 1.0, false, true));
+        assert_eq!((app.cfg.win_w, app.cfg.win_h), (1280, 800));
+        assert!(!app.win_size_dirty);
+
+        // Explicit normal resize DOES update saved window dimensions
+        assert!(app.handle_window_resize(1100, 700, 1.0, false, false));
+        assert_eq!((app.cfg.win_w, app.cfg.win_h), (1100, 700));
+        assert!(app.win_size_dirty);
+    }
+
+    #[test]
+    fn settings_sidebar_and_hud_have_zero_hitbox_overlaps_across_sizes() {
+        let mut fonts = FontAtlas::load_system();
+        let mut backdrop = GlassBackdrop::default();
+        let frame = TelemetryFrame::default();
+        let history = HistoryStore::default();
+        let integ = SystemIntegrations::default();
+        let gaming = GamingEcosystem::default();
+
+        for lang in [Lang::Ru, Lang::En] {
+            let cfg = AppConfig {
+                lang,
+                dopamine_pit: true,
+                ..Default::default()
+            };
+            let palette = get_palette(&cfg.theme);
+
+            for (w, h) in [(1280u32, 800u32), (1020, 660), (940, 580)] {
+                let mut state = AppUiState {
+                    page: Page::Settings,
+                    fun: FunModesState::from_config(&cfg),
+                    ..AppUiState::default()
+                };
+
+                for pass in 0..2 {
+                    let mut pixmap = Pixmap::new(w, h).expect("pixmap");
+                    let mut hitboxes = Vec::with_capacity(160);
+                    let mut chart_rects = Vec::with_capacity(8);
+                    {
+                        let mut pm = pixmap.as_mut();
+                        backdrop.render_into(&mut pm, palette, false);
+                        let mut canvas = UiCanvas {
+                            pixmap: pm,
+                            scale: 1.0,
+                            fonts: &mut fonts,
+                            palette,
+                            surface_style: cfg.surface_style,
+                            corner_style: cfg.corner_style,
+                            mouse_x: -100.0,
+                            mouse_y: -100.0,
+                            hitboxes: &mut hitboxes,
+                            chart_rects: &mut chart_rects,
+                            clip_rect: None,
+                            clip_mask: None,
+                        };
+                        let ctx = RenderCtx {
+                            cfg: &cfg,
+                            frame: &frame,
+                            history: &history,
+                            procs: &[],
+                            integ: &integ,
+                            gaming: &gaming,
+                        };
+                        render_app(&mut canvas, &mut state, &ctx);
+                        render_dopamine_overlay(&mut canvas, &state, cfg.lang);
+                    }
+
+                    // Every pair of interactive controls must be strictly non-overlapping
+                    for i in 0..hitboxes.len() {
+                        let (r1, ref a1) = hitboxes[i];
+                        assert!(
+                            r1.x >= 0.0 && r1.y >= 0.0 && r1.x + r1.w <= w as f32 + 0.5 && r1.y + r1.h <= h as f32 + 0.5,
+                            "hitbox out of bounds at {w}x{h} pass {pass}: {a1:?} => {r1:?}"
+                        );
+                        for (r2, a2) in &hitboxes[i + 1..] {
+                            assert!(
+                                r1.intersect(*r2).is_none(),
+                                "overlapping hitboxes at {w}x{h} pass {pass} ({lang:?}): {a1:?} ({r1:?}) vs {a2:?} ({r2:?})"
+                            );
+                        }
+                    }
+
+                    // On second pass, test scrolled all the way to bottom if scrollable
+                    state.settings_scroll = state.settings_max_scroll;
+                }
+            }
+
+            // Verify Mini-HUD layout has Minimize + Full and zero overlapping hitboxes
+            let mut pixmap = Pixmap::new(456, 108).expect("hud pixmap");
+            let mut hitboxes = Vec::with_capacity(16);
+            let mut chart_rects = Vec::new();
+            let mut state = AppUiState {
+                mini_hud: true,
+                ..AppUiState::default()
+            };
+            {
+                let mut pm = pixmap.as_mut();
+                backdrop.render_into(&mut pm, palette, false);
+                let mut canvas = UiCanvas {
+                    pixmap: pm,
+                    scale: 1.0,
+                    fonts: &mut fonts,
+                    palette,
+                    surface_style: cfg.surface_style,
+                    corner_style: cfg.corner_style,
+                    mouse_x: -100.0,
+                    mouse_y: -100.0,
+                    hitboxes: &mut hitboxes,
+                    chart_rects: &mut chart_rects,
+                    clip_rect: None,
+                    clip_mask: None,
+                };
+                let ctx = RenderCtx {
+                    cfg: &cfg,
+                    frame: &frame,
+                    history: &history,
+                    procs: &[],
+                    integ: &integ,
+                    gaming: &gaming,
+                };
+                render_app(&mut canvas, &mut state, &ctx);
+            }
+            assert!(hitboxes.iter().any(|(_, a)| *a == Action::MinimizeWindow));
+            assert!(hitboxes.iter().any(|(_, a)| *a == Action::ToggleMiniHud));
+            for i in 0..hitboxes.len() {
+                for (r2, a2) in &hitboxes[i + 1..] {
+                    assert!(
+                        hitboxes[i].0.intersect(*r2).is_none(),
+                        "overlapping Mini-HUD hitboxes: {:?} vs {:?}",
+                        hitboxes[i].1,
+                        a2
+                    );
+                }
+            }
+        }
+    }
 }

@@ -62,6 +62,7 @@ pub enum Action {
     ExportDiagReport,
     // HUD, Chart Window, Process Freeze, Desktop Integration, Recording & Alerts
     ToggleMiniHud,
+    MinimizeWindow,
     MiniHudJump(Page),
     SelectChartWindow(ChartWindow),
     OverviewChartGroup(OverviewChartGroup),
@@ -92,4 +93,5 @@ pub enum WorkerMsg {
     BenchStep(BenchId),
     Bench(BenchResult, bool), // (result, finished)
     Toast(String, bool),      // (message, refresh_integrations)
+    DesktopEntry(bool, String),
 }

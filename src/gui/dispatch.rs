@@ -9,6 +9,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::WindowLevel;
 
 use crate::benchmarks::BenchId;
+use crate::config::{MIN_WIN_H, MIN_WIN_W};
 use crate::desktop::{install_desktop_entry, is_desktop_installed, uninstall_desktop_entry};
 use crate::gaming::{build_launch_command, copy_to_clipboard, write_mangohud_preset};
 use crate::integrations::{apply_tuned_profile, launch_lact, set_display_mode, switch_scx};
@@ -36,38 +37,45 @@ impl GuiApp {
             Action::Nav(page) => self.navigate_to(page),
             Action::SelectTheme(id) => {
                 self.cfg.theme = id.to_string();
-                self.cfg.save();
+                self.state.fun.note_user_theme(&self.cfg.theme);
+                self.save_config();
                 #[cfg(windows)]
                 self.sync_win32_window_theme();
             }
             Action::SelectSurface(style) => {
                 self.cfg.surface_style = style;
-                self.cfg.save();
+                self.state.fun.note_user_surface(style);
+                self.save_config();
             }
             Action::SelectCorner(corner) => {
                 self.cfg.corner_style = corner;
-                self.cfg.save();
+                self.state.fun.note_user_corner(corner);
+                self.save_config();
                 #[cfg(windows)]
                 self.sync_win32_window_theme();
             }
             Action::ToggleDensity => {
                 self.cfg.compact_density = !self.cfg.compact_density;
-                self.cfg.save();
+                self.state.fun.note_user_density(self.cfg.compact_density);
+                self.save_config();
             }
             Action::SelectLang(lang) => {
                 self.cfg.lang = lang;
-                self.cfg.save();
+                self.state.fun.note_user_lang(lang);
+                self.save_config();
             }
             Action::SelectTempUnit(unit) => {
                 self.cfg.temp_unit = unit;
-                self.cfg.save();
+                self.state.fun.note_user_temp_unit(unit);
+                self.save_config();
                 if self.state.page == Page::Diagnostics {
                     self.state.hwmon_sensors = read_hwmon_sensors(unit, &self.frame);
                 }
             }
             Action::SelectPollMs(ms) => {
                 self.cfg.poll_ms = ms;
-                self.cfg.save();
+                self.state.fun.note_user_poll_ms(ms);
+                self.save_config();
             }
             Action::ToggleSafeMode => {
                 self.cfg.safe_mode = !self.cfg.safe_mode;
@@ -80,7 +88,7 @@ impl GuiApp {
             }
             Action::ToggleGroupProcs => {
                 self.cfg.group_processes = !self.cfg.group_processes;
-                self.cfg.save();
+                self.save_config();
             }
             Action::SortProcs(col) => {
                 if self.state.proc_sort_col == col {
@@ -153,7 +161,7 @@ impl GuiApp {
             Action::RefreshRobux => self.refresh_robux(),
             Action::ToggleRobuxAuto => {
                 self.cfg.robux_auto = !self.cfg.robux_auto;
-                self.cfg.save();
+                self.save_config();
             }
             Action::RobuxPack(pack) => self.state.robux.pack = pack,
             Action::AdjustRobuxPrice(delta) => self.state.robux.adjust(delta),
@@ -235,7 +243,8 @@ impl GuiApp {
             Action::CopyBenchResults => self.copy_bench_results(),
             Action::SelectChartWindow(win) => {
                 self.cfg.chart_window = win;
-                self.cfg.save();
+                self.state.fun.note_user_chart_window(win);
+                self.save_config();
             }
             Action::TogglePauseMonitor => {
                 self.state.paused_monitor = self
@@ -246,6 +255,14 @@ impl GuiApp {
             }
             Action::TogglePauseProcs => self.state.proc_paused = !self.state.proc_paused,
             Action::ToggleMiniHud => self.toggle_mini_hud(),
+            Action::MinimizeWindow => {
+                self.minimized = true;
+                self.surface_size = (0, 0);
+                self.last_hovered_hit = None;
+                if let Some(w) = &self.window {
+                    w.set_minimized(true);
+                }
+            }
             Action::MiniHudJump(target) => {
                 if self.state.mini_hud {
                     self.toggle_mini_hud();
@@ -256,12 +273,13 @@ impl GuiApp {
             Action::ToggleRecording => self.toggle_recording(),
             Action::ToggleAlerts => {
                 self.cfg.alerts_enabled = !self.cfg.alerts_enabled;
-                self.cfg.save();
+                self.save_config();
             }
             Action::CycleTheme => {
                 let next = next_palette(&self.cfg.theme);
                 self.cfg.theme = next.id.to_string();
-                self.cfg.save();
+                self.state.fun.note_user_theme(&self.cfg.theme);
+                self.save_config();
                 #[cfg(windows)]
                 self.sync_win32_window_theme();
                 self.set_toast(format!("Theme: {}", next.label));
@@ -269,10 +287,14 @@ impl GuiApp {
             Action::CycleSurface => {
                 let next = self.cfg.surface_style.next();
                 self.cfg.surface_style = next;
-                self.cfg.save();
+                self.state.fun.note_user_surface(next);
+                self.save_config();
                 self.set_toast(format!("Surface: {}", next.label()));
             }
             Action::Surprise | Action::UndoSurprise => {
+                if action == Action::UndoSurprise && !self.state.fun.can_undo_surprise() {
+                    return;
+                }
                 if action == Action::Surprise {
                     self.state.fun.surprise(&mut self.cfg);
                 } else {
@@ -282,7 +304,7 @@ impl GuiApp {
                 self.state.selected_pid = None;
                 self.state.selected_proc_detail = None;
                 self.navigate_to(Page::Settings);
-                self.cfg.save();
+                self.save_config();
                 #[cfg(windows)]
                 self.sync_win32_window_theme();
                 self.state.status_toast = None;
@@ -293,7 +315,7 @@ impl GuiApp {
                 self.state.fun.on_dementia_toggled(&mut self.cfg);
                 #[cfg(windows)]
                 self.sync_win32_window_theme();
-                self.cfg.save();
+                self.save_config();
                 let msg = if self.cfg.dementia_mode {
                     self.cfg.tr(
                         "Dementia Mode ON: wait... what settings did you pick?",
@@ -310,7 +332,7 @@ impl GuiApp {
             Action::ToggleDopaminePit => {
                 self.cfg.dopamine_pit = !self.cfg.dopamine_pit;
                 self.state.fun.on_dopamine_toggled(self.cfg.dopamine_pit);
-                self.cfg.save();
+                self.save_config();
                 let msg = if self.cfg.dopamine_pit {
                     self.cfg.tr(
                         "Press Ctrl+D when the marker reaches green (35–55%).",
@@ -335,13 +357,24 @@ impl GuiApp {
                 }
             }
             Action::ToggleDesktopEntry => {
-                let res = if self.state.desktop_installed {
-                    uninstall_desktop_entry()
-                } else {
-                    install_desktop_entry()
-                };
-                self.state.desktop_installed = is_desktop_installed();
-                self.set_toast(res.unwrap_or_else(|e| e));
+                if self.desktop_busy {
+                    return;
+                }
+                self.desktop_busy = true;
+                let remove = self.state.desktop_installed;
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let res = if remove {
+                        uninstall_desktop_entry()
+                    } else {
+                        install_desktop_entry()
+                    };
+                    let installed = is_desktop_installed();
+                    let _ = tx.send(WorkerMsg::DesktopEntry(
+                        installed,
+                        res.unwrap_or_else(|e| e),
+                    ));
+                });
             }
             Action::ExportSpecCard => {
                 let txt = build_spec_card(&self.frame, &self.cfg);
@@ -503,23 +536,40 @@ impl GuiApp {
         self.state.palette_open = false;
         self.state.proc_ctx_menu = None;
         self.last_hovered_hit = None;
+        self.surface_size = (0, 0);
+        let (target_w, target_h) = self.clamped_normal_size();
         if let Some(w) = &self.window {
+            if self.minimized || w.is_minimized() == Some(true) {
+                w.set_minimized(false);
+                self.minimized = false;
+                self.occluded = false;
+            }
             if self.state.mini_hud {
+                self.was_maximized_before_hud = w.is_maximized();
+                if self.was_maximized_before_hud {
+                    w.set_maximized(false);
+                }
+                // Lower min size BEFORE removing decorations so Win32 WM_GETMINMAXINFO allows shrinking.
+                w.set_min_inner_size(Some(LogicalSize::new(380.0, 96.0)));
                 w.set_decorations(false);
                 w.set_window_level(WindowLevel::AlwaysOnTop);
-                w.set_min_inner_size(Some(LogicalSize::new(380.0, 96.0)));
                 let _ = w.request_inner_size(LogicalSize::new(456.0, 108.0));
             } else {
-                w.set_decorations(true);
                 w.set_window_level(WindowLevel::Normal);
-                w.set_min_inner_size(Some(LogicalSize::new(1020.0, 660.0)));
-                let _ = w.request_inner_size(LogicalSize::new(
-                    self.cfg.win_w as f64,
-                    self.cfg.win_h as f64,
-                ));
+                w.set_decorations(true);
+                w.set_min_inner_size(Some(LogicalSize::new(MIN_WIN_W as f64, MIN_WIN_H as f64)));
+                let _ = w.request_inner_size(LogicalSize::new(target_w, target_h));
+                if self.was_maximized_before_hud {
+                    w.set_maximized(true);
+                    self.was_maximized_before_hud = false;
+                }
             }
-            w.request_redraw();
         }
+        #[cfg(windows)]
+        if !self.state.mini_hud {
+            self.sync_win32_window_theme();
+        }
+        self.request_redraw();
         crate::security::trim_heap();
     }
 
@@ -557,10 +607,16 @@ impl GuiApp {
     }
 
     pub(super) fn handle_keyboard(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
-        if self.modifiers.state().control_key()
-            && (event.repeat || self.handle_ctrl_shortcut(&event.logical_key))
-        {
-            return;
+        if self.modifiers.state().control_key() {
+            if let Key::Character(s) = &event.logical_key {
+                if !event.repeat && (s.eq_ignore_ascii_case("q") || s == "й") {
+                    self.shutdown(event_loop);
+                    return;
+                }
+            }
+            if event.repeat || self.handle_ctrl_shortcut(&event.logical_key) {
+                return;
+            }
         }
 
         if self.state.palette_open {
@@ -582,8 +638,11 @@ impl GuiApp {
                 } else if self.state.mini_hud {
                     self.toggle_mini_hud();
                     return;
+                } else if self.state.status_toast.is_some() {
+                    self.state.status_toast = None;
+                    self.toast_until = None;
                 } else {
-                    event_loop.exit();
+                    return;
                 }
             }
             Key::Named(NamedKey::Space)

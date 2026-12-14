@@ -13,6 +13,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
@@ -366,12 +367,20 @@ pub fn write_private_file_atomic(path: &Path, data: &[u8]) -> Result<(), String>
             return Err(format!("Refusing to overwrite symlink: {}", path.display()));
         }
     }
+    static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-    let tmp = path.with_file_name(format!(".{}.{}.{}.tmp", fname, std::process::id(), nanos));
+    let tmp = path.with_file_name(format!(
+        ".{}.{}.{}.{}.tmp",
+        fname,
+        std::process::id(),
+        nanos,
+        seq
+    ));
 
     let write_res = (|| -> Result<(), String> {
         let mut f = create_private_file(&tmp)?;
@@ -383,11 +392,30 @@ pub fn write_private_file_atomic(path: &Path, data: &[u8]) -> Result<(), String>
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.to_string());
+    let mut last_err = None;
+    let attempts = if cfg!(windows) { 5 } else { 1 };
+    for attempt in 0..attempts {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let retryable = cfg!(windows)
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::AlreadyExists
+                            | std::io::ErrorKind::WouldBlock
+                    );
+                last_err = Some(e);
+                if retryable && attempt + 1 < attempts {
+                    std::thread::sleep(Duration::from_millis(12 * (attempt as u64 + 1)));
+                    continue;
+                }
+                break;
+            }
+        }
     }
-    Ok(())
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.map_or_else(|| "atomic rename failed".into(), |e| e.to_string()))
 }
 
 /// Strict allowlist for power profile identifiers (prevents flag/argument injection).
