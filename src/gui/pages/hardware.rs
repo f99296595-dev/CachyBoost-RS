@@ -58,13 +58,10 @@ pub fn render_cpu(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_>) {
 
     let mid_y = top.y + top.h + gap;
     let mid_h = 195.0;
-    let half_w = (area.w - gap) * 0.5;
-    charts.draw(c, UiRect::new(area.x, mid_y, half_w, mid_h), Metric::Cpu);
-    charts.draw(
-        c,
-        UiRect::new(area.x + half_w + gap, mid_y, half_w, mid_h),
-        Metric::CpuTemp,
-    );
+    let third = (area.w - 2.0 * gap) / 3.0;
+    for (i,metric) in [Metric::Cpu, Metric::CpuClock, Metric::CpuTemp].into_iter().enumerate() {
+        charts.draw(c,UiRect::new(area.x + i as f32*(third+gap),mid_y,third,mid_h),metric);
+    }
 
     let grid_y = mid_y + mid_h + gap;
     let grid_h = (area.y + area.h - grid_y).max(160.0);

@@ -9,6 +9,8 @@ keywords = ["linux", "windows", "cachyos", "monitor", "performance"]
 categories = ["os::linux-apis", "os::windows-apis", "gui", "command-line-utilities"]
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 libloading = "0.8"
 fontdue = "0.9"
 roxmltree = { version = "0.21", default-features = false, features = ["std"] }

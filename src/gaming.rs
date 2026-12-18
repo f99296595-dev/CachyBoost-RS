@@ -10,6 +10,7 @@ use crate::config::Lang;
 use crate::security::{config_base_dir, write_private_file_atomic};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum HudPreset {
     Compact,
     FpsOnly,

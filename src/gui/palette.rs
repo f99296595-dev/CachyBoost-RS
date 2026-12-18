@@ -157,7 +157,7 @@ pub fn build_palette_items(
         label: lang
             .tr("Run All Benchmarks Suite", "Запустить все бенчмарки")
             .into(),
-        keywords: "benchmark run all suite cpu ram disk".into(),
+        keywords: "benchmark run all suite cpu gpu ram latency disk".into(),
         action: Action::RunBenchAll,
     });
 

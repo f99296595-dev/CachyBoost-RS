@@ -13,67 +13,306 @@ use crate::gui::state::{AppUiState, RenderCtx};
 
 pub fn render_benchmarks(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, ctx: &RenderCtx<'_>) {
     let p = c.palette;
-    let lang = ctx.lang();
-    let gap = 14.0;
-
-    let bar = UiRect::new(area.x, area.y, area.w, 48.0);
-    c.draw_card(bar, false);
-    c.draw_text(
-        ctx.tr(
-            "Native compiled Rust benchmarks (zero interpreter overhead)",
-            "Нативные скомпилированные тесты на Rust (без Python-накладных)",
-        ),
-        bar.x + 16.0,
-        bar.y + 16.0,
-        13.0,
-        true,
-        p.text_primary,
+    let x = area.x;
+    let y = area.y;
+    let w = area.w;
+    let busy = state.bench_running.is_some();
+    let n = state.bench_history.len();
+    let lab = state.efficiency.is_some();
+    let tr = |en, ru| ctx.tr(en, ru);
+    c.draw_button(
+        UiRect::new(x, y, 118., 32.),
+        tr("Tests", "Тесты"),
+        ButtonStyle::toggle(!lab),
+        Some(Action::Efficiency(None)),
     );
     c.draw_button(
-        UiRect::new(bar.x + bar.w - 356.0, bar.y + 9.0, 166.0, 30.0),
-        ctx.tr("Run All Suite", "Запустить все 4"),
-        ButtonStyle::primary_if(state.bench_running.is_none()),
-        Some(Action::RunBenchAll),
+        UiRect::new(x + 126., y, 138., 32.),
+        "Efficiency Lab",
+        ButtonStyle::toggle(lab),
+        Some(Action::Efficiency(Some(BenchId::CpuSingle))),
     );
-    c.draw_button(
-        UiRect::new(bar.x + bar.w - 180.0, bar.y + 9.0, 166.0, 30.0),
-        ctx.tr("Copy Results", "Копировать итоги"),
-        ButtonStyle::normal_if(!state.bench_results.is_empty()),
-        Some(Action::CopyBenchResults),
-    );
-
-    let grid_y = area.y + 60.0;
-    let cw = (area.w - gap) * 0.5;
-    let ch = 175.0;
-
-    for (i, id) in BenchId::ALL.iter().enumerate() {
-        let x = area.x + (cw + gap) * (i % 2) as f32;
-        let y = grid_y + (ch + gap) * (i / 2) as f32;
-        let r = UiRect::new(x, y, cw, ch);
-        c.draw_card(r, false);
-        c.draw_text(id.title(lang), r.x + 16.0, r.y + 14.0, 15.0, true, p.text_primary);
-        c.draw_text_clipped(id.description(lang), (r.x + 16.0, r.y + 38.0), 12.0, false, p.text_muted, r.w - 32.0);
-
-        let running_this = state.bench_running == Some(*id);
-        if running_this {
-            c.draw_text(ctx.tr("Running...", "Выполняется..."), r.x + 16.0, r.y + 76.0, 22.0, true, p.status_warn);
-        } else if let Some(res) = state.bench_results.get(id) {
-            c.draw_text(&res.score, r.x + 16.0, r.y + 72.0, 24.0, true, p.accent_secondary);
-            c.draw_text_clipped(&res.detail, (r.x + 16.0, r.y + 105.0), 11.5, false, p.text_secondary, r.w - 32.0);
+    let right = x + w;
+    for (i, label) in ["JSON", "CSV", tr("Copy", "Копировать")].into_iter().enumerate() {
+        let action = if i == 2 {
+            Action::CopyBenchResults
         } else {
-            c.draw_text("—", r.x + 16.0, r.y + 74.0, 24.0, true, p.text_muted);
-        }
-
-        let btn_lbl = if running_this {
-            ctx.tr("Running...", "Идёт тест...")
-        } else {
-            ctx.tr("Run Benchmark", "Запустить тест")
+            Action::ExportBench { csv: i == 1 }
         };
         c.draw_button(
-            UiRect::new(r.x + 16.0, r.y + r.h - 46.0, 148.0, 32.0),
-            btn_lbl,
-            ButtonStyle::primary_if(state.bench_running.is_none()),
-            Some(Action::RunBench(*id)),
+            UiRect::new(
+                right - 400. + i as f32 * 68.,
+                y,
+                if i == 2 { 104. } else { 62. },
+                32.,
+            ),
+            label,
+            ButtonStyle::normal_if(n > 0 || i == 2 && !state.bench_results.is_empty()),
+            Some(action),
+        );
+    }
+    c.draw_button(
+        UiRect::new(right - 150., y, 150., 32.),
+        if busy {
+            tr("Stop", "Остановить")
+        } else {
+            tr("Run all", "Запустить все")
+        },
+        ButtonStyle::Primary,
+        Some(if busy {
+            Action::CancelBench
+        } else {
+            Action::RunBenchAll
+        }),
+    );
+    let title = if state.bench_history_error {
+        tr("History unavailable", "Ошибка истории").to_owned()
+    } else if let Some(running) = state.bench_running {
+        format!(
+            "{}  ·  CPU {}  /  GPU {}",
+            running.title(ctx.lang()),
+            crate::sysfs::fmt_temp(ctx.frame.cpu.temp_c, ctx.cfg.temp_unit),
+            crate::sysfs::fmt_temp(ctx.frame.gpu.temp_c, ctx.cfg.temp_unit)
+        )
+    } else {
+        format!(
+            "{}  ·  {} / 128     ·     {}",
+            tr("History", "История"),
+            n,
+            ctx.frame.system.active_profile
+        )
+    };
+    c.draw_text_clipped(
+        &title,
+        (x + 3., y + 48.),
+        13.,
+        true,
+        if state.bench_history_error {
+            p.status_warn
+        } else {
+            p.text_secondary
+        },
+        w - 8.,
+    );
+    if let Some(id) = state.efficiency {
+        return efficiency(c, area, state, ctx, id);
+    }
+    let h = ((area.h - 136.) / BenchId::ALL.len() as f32).clamp(54., 77.);
+    let start = y + 77.;
+    c.draw_card(
+        UiRect::new(x, start, w, h * BenchId::ALL.len() as f32 + 32.),
+        false,
+    );
+    for (label, pos) in [
+        (tr("WORKLOAD", "НАГРУЗКА"), 0.02),
+        (tr("LAST", "РЕЗУЛЬТАТ"), 0.34),
+        (tr("VS PREVIOUS", "К ПРЕДЫДУЩЕМУ"), 0.61),
+    ] {
+        c.draw_text(label, x + w * pos, start + 12., 11., true, p.text_muted);
+    }
+    for (i, &id) in BenchId::ALL.iter().enumerate() {
+        let top = start + 32. + i as f32 * h;
+        c.fill_rect(UiRect::new(x + 12., top, w - 24., 1.), p.border);
+        let mut rows = state.bench_history.iter().rev().filter(|e| e.id == id);
+        let latest = rows.next();
+        let before = rows.next();
+        let running = state.bench_running == Some(id);
+        let res = state.bench_results.get(&id);
+        let failed = res.is_some_and(|r| r.value.is_none());
+        let score = if running {
+            tr("Running…", "Выполняется…").into()
+        } else if let Some(r) = res {
+            r.score.clone()
+        } else {
+            latest.map(|e| e.score()).unwrap_or("—".into())
+        };
+        let detail = if failed {
+            res.unwrap().detail.clone()
+        } else {
+            latest
+                .map(|e| format!("{} · {}", e.profile, peak(e)))
+                .unwrap_or_default()
+        };
+        let delta = if failed || running || state.bench_history_error {
+            None
+        } else {
+            latest.zip(before).and_then(|(a, b)| a.delta(b))
+        };
+        let base = delta.as_ref().and(before).map(|e| e.score()).unwrap_or_default();
+        let a = top + h / 2. - 16.;
+        for (pos, width, text, desc, color) in [
+            (
+                0.02,
+                0.31,
+                id.title(ctx.lang()),
+                id.description(ctx.lang()),
+                p.text_primary,
+            ),
+            (
+                0.34,
+                0.26,
+                &score,
+                &detail,
+                if failed { p.status_warn } else { p.accent_secondary },
+            ),
+            (0.61, 0.21, delta.as_deref().unwrap_or("—"), &base, p.text_primary),
+        ] {
+            c.draw_text_clipped(text, (x + w * pos, a), 13.5, true, color, w * width);
+            c.draw_text_clipped(desc, (x + w * pos, a + 20.), 11., false, p.text_muted, w * width);
+        }
+        c.draw_button(
+            UiRect::new(right - w * 0.16, top + h / 2. - 16., w * 0.14, 32.),
+            tr("Run", "Запуск"),
+            ButtonStyle::normal_if(!busy),
+            Some(Action::RunBench(id)),
+        );
+    }
+    let bottom = start + 45. + h * BenchId::ALL.len() as f32;
+    c.draw_text_clipped(
+        tr(
+            "CPU / GPU peak °C · Lower latency is better. GLX measures a synthetic scene.",
+            "Пики CPU / GPU в °C · Меньше задержка — лучше. GLX измеряет синтетическую сцену.",
+        ),
+        (x + 3., bottom),
+        12.,
+        false,
+        p.text_secondary,
+        w,
+    );
+    if bottom + 65. < y + area.h {
+        c.draw_text(
+            tr("Recent runs", "Последние запуски"),
+            x + 3.,
+            bottom + 31.,
+            14.,
+            true,
+            p.text_primary,
+        );
+        for (i, e) in state.bench_history.iter().rev().enumerate() {
+            let ty = bottom + 56. + 25. * i as f32;
+            if ty + 16. > y + area.h {
+                break;
+            }
+            c.draw_text_clipped(
+                &format!(
+                    "{}    ·    {}    ·    {}    ·    {}",
+                    e.id.title(ctx.lang()),
+                    e.score(),
+                    e.profile,
+                    peak(e)
+                ),
+                (x + 3., ty),
+                12.,
+                false,
+                p.text_secondary,
+                w - 6.,
+            );
+        }
+    }
+}
+
+fn peak(e: &crate::bench_history::Entry) -> String {
+    let t = |v: Option<f64>| v.map(|n| format!("{n:.0}°")).unwrap_or("—".into());
+    format!("{} / {}", t(e.sensors.cpu_c), t(e.sensors.gpu_c))
+}
+
+fn efficiency(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, ctx: &RenderCtx<'_>, id: BenchId) {
+    let p = c.palette;
+    let x = area.x;
+    let w = area.w;
+    let y = area.y + 80.;
+    let tr = |en, ru| ctx.tr(en, ru);
+    let supported: Vec<_> = BenchId::ALL
+        .iter()
+        .copied()
+        .filter(|k| !matches!(k, BenchId::Storage | BenchId::Latency))
+        .collect();
+    let bw = (w + 8.) / supported.len() as f32;
+    for (i, k) in supported.iter().enumerate() {
+        c.draw_button(
+            UiRect::new(x + i as f32 * bw, y, bw - 8., 32.),
+            match k {
+                BenchId::CpuSingle=>"CPU · 1T",
+                BenchId::CpuMulti=>"CPU · MT",
+                BenchId::MemStream=>"RAM",
+                _=>"GPU · GLX",
+            },
+            ButtonStyle::toggle(*k == id),
+            Some(Action::Efficiency(Some(*k))),
+        );
+    }
+    c.draw_text_clipped(
+        tr(
+            "Throughput / mean AMD PPT · last measured run per profile",
+            "Скорость / средняя мощность AMD PPT · последний замер для каждого профиля",
+        ),
+        (x, y + 52.),
+        14.,
+        true,
+        p.text_primary,
+        w,
+    );
+    let mut profiles: Vec<(&crate::bench_history::Entry, f64)> = Vec::new();
+    for e in state.bench_history.iter().rev().filter(|e| e.id == id) {
+        if let Some(v) = e.efficiency() {
+            if !profiles
+                .iter()
+                .any(|(s, _)| s.profile == e.profile)
+            {
+                profiles.push((e, v));
+            }
+        }
+    }
+    profiles.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let Some((_, best)) = profiles.first() else {
+        c.draw_text_clipped(
+            tr(
+                "Run this test with a readable PPT sensor. Missing power is never estimated.",
+                "Запустите тест с доступным датчиком PPT. Без замеров мощности расчёт недоступен.",
+            ),
+            (x, y + 97.),
+            13.,
+            false,
+            p.text_secondary,
+            w,
+        );
+        return;
+    };
+    if let Some(pick)=crate::lab::balanced(&profiles) {
+        let hint=format!("{} · {}   /   {}",tr("Coolest near peak","Холоднее при близкой скорости"),pick.profile,
+          tr("≥95% of peak speed and ≥90% of best efficiency","≥95% макс. скорости и ≥90% лучшей эффективности"));
+        c.draw_text_clipped(&hint,(x,y+84.),12.,true,p.accent_secondary,w);
+    }
+    for (i, (e, v)) in profiles.iter().enumerate() {
+        let top = y + 123. + i as f32 * 68.;
+        if top + 60. > area.y + area.h {
+            break;
+        }
+        c.draw_text_clipped(&e.profile, (x, top), 14., true, p.text_primary, w * 0.24);
+        c.draw_text_clipped(
+            &format!(
+                "{}    ·    {:.1} W    ·    {}    ·    {:.2} {}/W",
+                e.score(),
+                e.sensors.watts.unwrap_or_default(),
+                peak(e),
+                v,
+                e.unit
+            ),
+            (x + w * 0.25, top),
+            13.,
+            true,
+            p.text_secondary,
+            w * 0.74,
+        );
+        c.fill_rounded_rect(UiRect::new(x, top + 29., w, 7.), 3., p.track_bg);
+        c.fill_rounded_rect(
+            UiRect::new(x, top + 29., w * (v / best) as f32, 7.),
+            3.,
+            if i == 0 {
+                p.accent_secondary
+            } else {
+                p.accent_primary
+            },
         );
     }
 }
@@ -86,9 +325,15 @@ pub fn render_diagnostics(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState
     c.draw_card(bar, false);
     c.draw_text(
         if cfg!(windows) {
-            ctx.tr("Real-Time Health Audit & System Sensors", "Диагностика системы и датчики Windows")
+            ctx.tr(
+                "Real-Time Health Audit & System Sensors",
+                "Диагностика системы и датчики Windows",
+            )
         } else {
-            ctx.tr("Real-Time Health Audit & Live hwmon Sensors", "Диагностика системы и все датчики hwmon")
+            ctx.tr(
+                "Real-Time Health Audit & Live hwmon Sensors",
+                "Диагностика системы и все датчики hwmon",
+            )
         },
         bar.x + 16.0,
         bar.y + 15.0,
@@ -109,14 +354,60 @@ pub fn render_diagnostics(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState
         Some(Action::ExportDiagReport),
     );
 
-    let body_y = area.y + 56.0;
+    let mut body_y = area.y + 56.0;
+    if cfg!(target_os = "linux") {
+        let (mut warn, mut tip) = state.pressure.advice(ctx.cfg);
+        if !warn && ctx.frame.cpu.total_load < 70.0 {
+            if let Some(core)=ctx.frame.cpu.cores.iter().find(|c|c.load_pct>=95.0) {
+                warn=true;
+                tip=format!("CPU {} · {:.0}% · {}",core.id,core.load_pct,ctx.tr("Possible thread bottleneck","Возможен упор в один поток"));
+            }
+        }
+        let fg = if warn { p.status_warn } else { p.text_secondary };
+        let line = format!(
+            "{}   ·   {}",
+            ctx.tr("PSI · 10 s", "PSI · 10 с"),
+            state.pressure.summary()
+        );
+        c.draw_text_clipped(
+            &line,
+            (area.x + 4.0, body_y + 4.0),
+            12.0,
+            true,
+            p.text_primary,
+            area.w * 0.53,
+        );
+        c.draw_text_clipped(
+            &tip,
+            (area.x + area.w * 0.55, body_y + 4.0),
+            12.0,
+            false,
+            fg,
+            area.w * 0.45,
+        );
+        body_y += 30.0;
+    }
     let body_h = (area.y + area.h - body_y).max(200.0);
     let left_w = area.w * 0.63;
     let right_w = area.w - left_w - gap;
 
     // Left: Health findings
-    let findings = run_diagnostics(ctx.frame, ctx.cfg);
-    let card_h = 68.0;
+    let mut findings = run_diagnostics(ctx.frame, ctx.cfg);
+    if crate::diagnostics::possible_throttling(ctx.history) {
+        if let Some(item) = findings.first_mut().filter(|_| ctx.frame.cpu.temp_c.is_some()) {
+            if item.severity == Severity::Ok {
+                item.severity = Severity::Warn;
+            }
+            item.recommendation = ctx
+                .tr(
+                    "Possible thermal limit · moderate confidence. Compare clocks and cooling.",
+                    "Возможен троттлинг · средняя уверенность. Проверьте охлаждение и частоту.",
+                )
+                .into();
+        }
+    }
+    let spacing = 6.0;
+    let card_h = ((body_h + spacing) / findings.len() as f32 - spacing).clamp(46.0, 68.0);
     let mut y = body_y;
     for item in findings {
         if y + card_h > area.y + area.h + 4.0 {
@@ -130,11 +421,25 @@ pub fn render_diagnostics(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState
             Severity::Crit => ("CRIT", p.status_crit),
         };
         let bw = c.draw_badge(r.x + 12.0, r.y + 12.0, lbl, col.with_alpha(38), col);
-        c.draw_text_clipped(&item.title, (r.x + 20.0 + bw, r.y + 14.0), 13.0, true, p.text_primary, r.w - bw - 165.0);
+        c.draw_text_clipped(
+            &item.title,
+            (r.x + 20.0 + bw, r.y + 14.0),
+            13.0,
+            true,
+            p.text_primary,
+            r.w - bw - 165.0,
+        );
         let sw = c.measure(&item.summary, 11.5, true);
         c.draw_text(&item.summary, r.x + r.w - sw - 14.0, r.y + 14.0, 11.5, true, col);
-        c.draw_text_clipped(&item.recommendation, (r.x + 12.0, r.y + 42.0), 11.5, false, p.text_secondary, r.w - 24.0);
-        y += card_h + 9.0;
+        c.draw_text_clipped(
+            &item.recommendation,
+            (r.x + 12.0, r.y + card_h - 21.0),
+            11.5,
+            false,
+            p.text_secondary,
+            r.w - 24.0,
+        );
+        y += card_h + spacing;
     }
 
     // Right: All live Linux hwmon sensors table
@@ -169,10 +474,24 @@ pub fn render_diagnostics(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState
             );
         }
         let name = format!("{} · {}", s.chip, s.label);
-        c.draw_text_clipped(&name, (scard.x + 14.0, sy + 2.0), 11.5, false, p.text_secondary, scard.w - 106.0);
+        c.draw_text_clipped(
+            &name,
+            (scard.x + 14.0, sy + 2.0),
+            11.5,
+            false,
+            p.text_secondary,
+            scard.w - 106.0,
+        );
         let vw = c.measure(&s.value, 11.5, true);
         let val_col = if s.hot { p.status_warn } else { p.accent_secondary };
-        c.draw_text(&s.value, scard.x + scard.w - vw - 14.0, sy + 2.0, 11.5, true, val_col);
+        c.draw_text(
+            &s.value,
+            scard.x + scard.w - vw - 14.0,
+            sy + 2.0,
+            11.5,
+            true,
+            val_col,
+        );
         sy += 24.0;
     }
 }

@@ -27,7 +27,9 @@ CachyBoost-RS is designed for local desktop administration on **Linux** and **Wi
    - The GUI checks public Robux prices and exchange rates every five hours by default. To disable automatic requests, turn off **Auto** on the Robux page or set `"robux_auto": false` in `settings.json` before launch. The manual refresh button and `--update-robux` work independently of this setting.
    - The system curl client makes HTTPS GET requests to fixed URLs on `robloxden.com` and `www.ecb.europa.eu` with redirects disabled. These servers can see normal connection metadata such as the source IP. The app sends no account details, price inputs or system telemetry. It caches only validated amounts, rates and timestamps.
    - Package update checks run on demand via `checkupdates`, `paru`, `yay` or `winget`.
-   - Gaming Hub is 100% read-only for Steam libraries and never injects into or modifies game memory or files.
+   - The library scanner reads manifests only. A Steam launch rule is explicitly saved per AppID and enabled by installing its launch option. It executes as the user, forwards the original argument vector without a shell and may invoke GameMode, MangoHud or a previously approved TuneD profile. GUI Safe Mode prevents authorizing new TuneD rules. Remove the Steam launch option to revoke automatic use.
+   - On Linux a user-private lock serializes TuneD changes. The restore journal is written before application and checked against the current profile before rollback. Recovery after a crash requires an explicit Restore action. If another tool changed the profile, inspect the current configuration before removing a stale journal.
+   - Benchmark scores and session summaries are bounded private local JSON files. Exported JSON and CSV files in the home directory are retained until manually removed.
 
 ## Reporting a Vulnerability
 

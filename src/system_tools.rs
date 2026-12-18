@@ -875,6 +875,10 @@ pub fn export_diagnostics_report(f: &TelemetryFrame, cfg: &AppConfig) -> Result<
     let path = home_dir().join("cachyboost-rs-report.txt");
     let mut txt = build_spec_card(f, cfg);
     txt.push_str("\n=== Diagnostics Findings ===\n");
+    if cfg!(target_os = "linux") {
+        let psi = crate::diagnostics::Pressure::read();
+        txt.push_str(&format!("PSI some avg10: {} — {}\n", psi.summary(), psi.advice(cfg).1));
+    }
     for d in run_diagnostics(f, cfg) {
         let sev = match d.severity {
             Severity::Ok => "OK",

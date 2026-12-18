@@ -13,6 +13,7 @@ use crate::security::{resolve_trusted_bin, run_cmd_timeout};
 use crate::security::{validate_kscreen_token, validate_scx_name, validate_tuned_profile};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum TunedProfile {
     PowerSaver,
     Balanced,
@@ -96,6 +97,8 @@ pub struct DisplayInfo {
 
 #[derive(Clone, Debug, Default)]
 pub struct SystemIntegrations {
+    #[cfg(unix)]
+    pub available: Vec<TunedProfile>,
     pub tuned_active: bool,
     pub tuned_profile: String,
     pub scx_current: String,
@@ -113,7 +116,7 @@ pub fn has_bin(name: &str) -> bool {
 // ── Linux integrations ────────────────────────────────────────────────────────
 
 #[cfg(unix)]
-fn is_service_active(unit: &str) -> bool {
+pub(crate) fn is_service_active(unit: &str) -> bool {
     let Some(bin) = resolve_trusted_bin("systemctl") else {
         return false;
     };
@@ -160,6 +163,7 @@ pub fn probe_integrations() -> SystemIntegrations {
     let display = query_kscreen_display();
 
     SystemIntegrations {
+        available: TunedProfile::ALL.into_iter().filter(|p| crate::boost::linux::installed(*p)).collect(),
         tuned_active,
         tuned_profile,
         scx_current,

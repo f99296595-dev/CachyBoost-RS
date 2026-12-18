@@ -14,6 +14,7 @@ pub enum Metric {
     Ram,
     Swap,
     CpuTemp,
+    CpuClock,
     GpuTemp,
     DiskRead,
     DiskWrite,
@@ -24,6 +25,7 @@ pub enum Metric {
 #[derive(Clone, Copy)]
 enum Unit {
     Percent,
+    Clock,
     Temperature(TempUnit),
     Rate,
 }
@@ -32,6 +34,7 @@ impl Unit {
     // All values on one chart use the same unit, including its summary.
     fn scale(self, max: f32) -> (f32, &'static str, f32) {
         match self {
+            Self::Clock => (0.001," GHz",(max * 1.08).max(1000.)),
             Self::Percent => (1.0, "%", 100.0),
             Self::Temperature(t) => (1.0, t.suffix(), max.max(105.0)),
             Self::Rate => {
@@ -113,6 +116,7 @@ impl<'a> Charts<'a> {
                 Unit::Percent,
                 p.accent_secondary,
             ),
+            Metric::CpuClock => (lang.tr("CPU clock","Частота CPU"),&h.cpu_clock,Unit::Clock,p.accent_secondary),
             Metric::CpuTemp => (
                 lang.tr("CPU temperature", "Температура CPU"),
                 &h.cpu_temp,

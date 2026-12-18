@@ -223,8 +223,8 @@ impl Page {
             Self::Benchmarks => (
                 lang.tr("Benchmarks", "Бенчмарки"),
                 lang.tr(
-                    "Native Rust CPU, Memory & Storage benchmarks",
-                    "Нативные тесты CPU, памяти и диска на Rust",
+                    "Benchmark Lab · CPU, GPU, RAM, I/O",
+                    "Benchmark Lab · CPU, GPU, RAM, I/O",
                 ),
             ),
             Self::Diagnostics => (
@@ -385,6 +385,7 @@ pub struct AppUiState {
     pub proc_ctx_menu: Option<ProcContextMenu>,
     pub proc_row_rects: Vec<(UiRect, i32, String, bool)>,
     // Diagnostics live hwmon sensors
+    pub pressure: crate::diagnostics::Pressure,
     pub hwmon_sensors: Vec<SensorReading>,
     pub robux: super::pages::robux::Comparison,
     // Gaming Hub
@@ -392,6 +393,8 @@ pub struct AppUiState {
     pub gaming_mangohud: bool,
     pub gaming_wayland: bool,
     pub gaming_hud_preset: HudPreset,
+    #[cfg(unix)]
+    pub editor: Option<crate::sessions::Editor>,
     pub gaming_games_scroll: usize,
     // System page (CachyOS / Arch)
     pub sys_tab: SystemTab,
@@ -400,6 +403,12 @@ pub struct AppUiState {
     pub sys_busy: bool,
     pub sys_scroll: usize,
     // Benchmarks
+    pub bench_history: Vec<crate::bench_history::Entry>,
+    pub bench_history_error: bool,
+    pub preview: Option<crate::integrations::TunedProfile>,
+    pub pending_restore: bool,
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub efficiency: Option<BenchId>,
     pub bench_running: Option<BenchId>,
     pub bench_results: HashMap<BenchId, BenchResult>,
     // Command Palette (Ctrl+K)
@@ -434,18 +443,27 @@ impl Default for AppUiState {
             selected_proc_detail: None,
             proc_ctx_menu: None,
             proc_row_rects: Vec::new(),
+            pressure: Default::default(),
             hwmon_sensors: Vec::new(),
             robux: Default::default(),
             gaming_gamemode: true,
             gaming_mangohud: true,
             gaming_wayland: false,
             gaming_hud_preset: HudPreset::Compact,
+            #[cfg(unix)]
+            editor: None,
             gaming_games_scroll: 0,
             sys_tab: SystemTab::Startup,
             sys_maint_action: MaintAction::Cache,
             sys_output: String::new(),
             sys_busy: false,
             sys_scroll: 0,
+            bench_history: Vec::new(),
+            bench_history_error: false,
+            preview: None,
+            pending_restore: false,
+            cancel: Default::default(),
+            efficiency: None,
             bench_running: None,
             bench_results: HashMap::new(),
             palette_open: false,
@@ -476,5 +494,17 @@ impl<'a> RenderCtx<'a> {
 
     pub const fn tr(&self, en: &'static str, ru: &'static str) -> &'static str {
         self.cfg.tr(en, ru)
+    }
+}
+
+impl AppUiState {
+    pub fn load_bench_history(&mut self) {
+        match crate::bench_history::load() {
+            Ok(entries) => {
+                self.bench_history = entries;
+                self.bench_history_error = false;
+            }
+            Err(_) => self.bench_history_error = true,
+        }
     }
 }

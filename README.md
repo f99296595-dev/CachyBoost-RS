@@ -11,6 +11,8 @@
 
 ## Why CachyBoost-RS?
 
+The table below contains historical measurements. See [ROADMAP.md](ROADMAP.md) for recent runs normalized to one logical CPU.
+
 | Mode | Real Memory (`PSS` / Working Set) | Idle CPU (1 Hz) | Binary Size |
 | :--- | :---: | :---: | :---: |
 | **Native Retina GUI** (`2560×1600`, 2× HiDPI) | **~42 MiB** *(~7 MiB app heap)* | **~0.06% total** | **~3.4 MiB** |
@@ -39,11 +41,47 @@
 9. **System**:
    - **Linux**: Startup & `systemd-analyze`, Repo (`checkupdates`) + AUR (`paru`/`yay`) updates, Maintenance (`paccache`, orphans, shader caches, Polkit cleanup), Btrfs Snapshots (`snapper`/`timeshift`).
    - **Windows**: zero-subprocess UTF-8 Registry Startup inspector (`HKCU`/`HKLM`/`WOW64` + folders), cleaned `winget upgrade`, Temp / Update / CrashDumps / DirectX+NVIDIA+AMD+Intel+Steam shader caches, recursive `%TEMP%` cleanup, and instant Win32 OS / BIOS / Motherboard / Secure Boot / HVCI / HAGS info.
-10. **Benchmarks**: native Rust CPU 1T, CPU MT, Memory Stream, and private-cache Storage I/O benchmarks + 1-click **Run All Suite** & clipboard copy.
+10. **Benchmarks**: CPU 1T, CPU MT, memory bandwidth, random-access latency, temporary-file storage I/O and a Linux GLX scene. History, cancellation, JSON/CSV and Efficiency Lab.
 11. **Diagnostics**: real-time health audit, live `hwmon` / Windows system sensors panel, Spec Card copy, and `.txt` report export.
 12. **Settings (`Appearance & Design`)**: 8 visual theme swatches, `Classic` / `Liquid Glass` / `Flat Minimal`, `Rounded` / `Sharp`, `Standard` / `Compact` density, `RU`/`EN`, `°C`/`°F`, poll rate, alerts, 1-click **KDE App Menu / Windows Start Menu** shortcut installer, and optional toggleable **Chaos & Fun Modes** (*Dementia Mode* & *Dopamine Pit*).
 13. **Live monitor** (`Ctrl+M` or `--monitor`) shows CPU and GPU load, RAM usage, CPU and GPU temperatures, disk reads and writes, and network download and upload on one timeline.
 14. **Robux prices** compares one-time web packages of 500, 1,000 or 2,000 Robux in Canada, the US, the UK and Germany. Adjust your own USD price per 500 to compare the cost of the same quantity.
+
+### Smart Boost and recovery on Linux
+
+Open **Performance**. Smart Boost suggests a profile from the latest CPU/GPU activity, temperature and battery state. It shows a reason and the underlying TuneD profile before confirmation. Unlock controls, select a profile and confirm. Use **Restore** to return to the previous setting. The app supports one outstanding change at a time. Manual changes persist across GUI exit. After a crash the next launch displays a reminder. A changed external profile blocks automatic restoration.
+
+Supported manual TuneD profiles are powersave (Eco), balanced, throughput-performance and latency-performance (Gaming). Backend availability, installed files, manual mode and the active profile are checked before changing the system. The app never writes RyzenAdj, power limits or firmware settings. TuneD controls the actual policy and may require authorization. Other controls such as the scheduler remain independent.
+
+### Steam rules and session comparison on Linux
+
+1. Open **Gaming** and select a title in the Steam list. Select HUD, Proton Wayland and either GameMode or a temporary TuneD profile. To authorize a TuneD rule, unlock controls under Performance first. Select **Keep current** for monitoring without a power change.
+2. Save and copy the command. Paste it once into that game's Steam launch options. The command points at this executable. Copy again if you move it. The app does not edit Steam settings.
+3. At launch the wrapper checks SteamAppId, loads that AppID's local rule and passes arguments directly to the process. A saved rule is a standing authorization independent of the GUI lock. If prerequisites fail, the game can start without tuning. After the launched process exits the wrapper checks and restores TuneD. Launchers that detach may end monitoring early. Reopen the title to compare recent sessions. Remove the launch option to stop using the wrapper.
+
+Session summaries include CPU and GPU load, CPU temperature, average core clock and clock deviation. The wrapper samples approximately every two seconds. It keeps at most 100 summaries across games. The summaries describe system activity and contain no game frame-time measurements. Profiles live in steam-APPID.json and summaries in game-sessions.json alongside settings. No game files are modified.
+
+### Workloads and Efficiency Lab
+
+Use the **Benchmarks** page or run `./cachyboost-rs --benchmark KEY` with cpu_1t, cpu_mt, mem_stream, latency, storage or gpu (Linux). CPU and memory bandwidth runs repeat for approximately two seconds. Latency uses a randomized dependent chain over 32 MiB. The disk test checks for 256 MiB free on Linux, writes 128 MiB, requests cache eviction and verifies the read length. Filesystem caches or compression may affect results.
+
+The Linux GPU test requires glxgears and stdbuf with X11 or XWayland. Keep the 640×480 window open and unchanged. The score is a five-second synthetic GLX throughput measurement, sensitive to the compositor, driver and CPU. Do not interpret it as game FPS. A recognized software renderer or a missing tool produces no score.
+
+Linux samples available CPU and AMD GPU temperatures every 100 ms. At 90 °C, cancellation or the 15-second deadline, the current result is discarded and the suite stops at a cooperative checkpoint. Blocking I/O can finish later. Missing sensors stay unavailable. This check is supplementary to firmware protections.
+
+Efficiency Lab ranks the latest measured result per profile for the selected test by throughput divided by sampled mean AMD PPT. The calculation requires one readable amdgpu PPT source and at least ten positive readings. CPU and integrated GPU power are never added. The displayed value estimates performance per watt of that power domain. Other system activity can skew it. When temperatures are available for two or more profiles, the lowest measured peak among runs within 5% of maximum speed and 10% of best efficiency is highlighted.
+
+### Benchmark history and comparison
+
+The Benchmarks page keeps the last 128 successful test results in `benchmarks-v1.json` next to the app settings. Run the same test twice to see the percentage change from the previous successful run. Storage write and read speeds are compared separately. Results survive restart. The Linux TuneD label is sampled before each workload. A change in score alone cannot identify its cause.
+
+**JSON** and **CSV** export the complete retained history into a new private file in the home directory. Times are Unix milliseconds. The value column holds throughput in the indicated unit, or write speed for storage. Storage reads use the separate read_mib_s column. If the history file is invalid, the app leaves it untouched and shows an error. Move the file aside to start a new log.
+
+### Linux resource stalls and background sampling
+
+Diagnostics and the text report show [Linux PSI](https://docs.kernel.org/accounting/psi.html) for CPU, RAM and I/O. The values use `some avg10`. At least one task was waiting for the resource for the reported fraction of time. A moderate signal begins at 5%, a strong signal at 15%. These thresholds are heuristics. The recommendation highlights the largest observed stall fraction. Diagnostics also checks single-thread saturation and sustained high CPU load with rising heat and a clock drop. This is a correlation, not hardware confirmation of throttling. Unavailable readings show N/A.
+
+When the window system reports the app as minimized or occluded, the GUI samples every 2 seconds with alerts enabled and every 10 seconds otherwise. An active recording or benchmark retains the configured sampling interval. Restoring the window returns to normal polling. On the focused Overview page at 1 Hz, after 12 seconds without input and with low load and temperature, the GUI paints every second sample. Underlying data collection continues at 1 Hz. Input, high utilization or heat restores normal painting. An unfocused visible window keeps sampling and limits periodic painting to once per eight seconds, except for the live monitor, HUD and active benchmarks.
 
 ### GPU sensor support
 

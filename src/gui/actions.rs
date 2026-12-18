@@ -31,6 +31,9 @@ pub enum Action {
     CloseContextMenu,
     // Performance & Integrations
     ApplyTuned(TunedProfile),
+    ConfirmTuned,
+    #[cfg(unix)]
+    RestoreTuned,
     SwitchScx(String),
     SetDisplayMode(String, String),
     LaunchLact,
@@ -48,6 +51,8 @@ pub enum Action {
     CopyLaunchCmd,
     WriteMangohudConf,
     RefreshGaming,
+    #[cfg(unix)]
+    GameRule(super::pages::gaming::RuleAction),
     // System (CachyOS / Arch)
     SystemSubTab(SystemTab),
     SystemRunTopic(SystemTopic),
@@ -57,7 +62,10 @@ pub enum Action {
     // Benchmarks, Diagnostics & Export
     RunBench(BenchId),
     RunBenchAll,
+    CancelBench,
+    Efficiency(Option<BenchId>),
     CopyBenchResults,
+    ExportBench { csv: bool },
     ExportSpecCard,
     ExportDiagReport,
     // HUD, Chart Window, Process Freeze, Desktop Integration, Recording & Alerts
@@ -91,6 +99,7 @@ pub enum WorkerMsg {
     Gaming(u64, GamingEcosystem),
     SysOutput(u64, String),
     BenchStep(BenchId),
+    BenchHistory(Result<Vec<crate::bench_history::Entry>, String>),
     Bench(BenchResult, bool), // (result, finished)
     Toast(String, bool),      // (message, refresh_integrations)
     DesktopEntry(bool, String),

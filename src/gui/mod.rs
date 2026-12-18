@@ -100,6 +100,9 @@ pub fn render_screenshot(
         fun: FunModesState::from_config(&cfg),
         ..AppUiState::default()
     };
+    if page == Page::Benchmarks {
+        state.load_bench_history();
+    }
     if page == Page::Robux {
         state.robux.feed.load();
     }
@@ -107,6 +110,7 @@ pub fn render_screenshot(
         state.sys_output = inspect_startup(cfg.lang);
     }
     if page == Page::Diagnostics {
+        state.pressure = crate::diagnostics::Pressure::read();
         state.hwmon_sensors = read_hwmon_sensors(cfg.temp_unit, &frame);
     }
     if page == Page::Processes {
@@ -214,6 +218,9 @@ pub(super) struct GuiApp {
     mouse_y: f32,
     pub(super) modifiers: Modifiers,
     last_tick: Instant,
+    last_paint: Instant,
+    last_input: Instant,
+    focused: bool,
     toast_until: Option<Instant>,
 
     pub(super) tx: Sender<WorkerMsg>,
@@ -238,6 +245,15 @@ impl GuiApp {
             ..AppUiState::default()
         };
         state.robux.feed.load();
+        #[cfg(unix)]
+        { state.pending_restore = crate::boost::linux::journal().exists(); }
+        if state.pending_restore && !start_hud {
+            state.status_toast=Some(cfg.tr("Saved TuneD state · see Performance","Сохранён профиль TuneD · откат в разделе «Производительность»").into());
+        }
+        if page == Page::Benchmarks {
+            state.load_bench_history();
+        }
+        let recovery_notice=state.status_toast.as_ref().map(|_|Instant::now()+Duration::from_secs(8));
         Self {
             cfg,
             state,
@@ -273,7 +289,10 @@ impl GuiApp {
             mouse_y: -100.0,
             modifiers: Modifiers::default(),
             last_tick: Instant::now(),
-            toast_until: None,
+            last_paint: Instant::now(),
+            last_input: Instant::now(),
+            focused: true,
+            toast_until: recovery_notice,
             tx,
             rx,
             window: None,
@@ -294,6 +313,7 @@ impl GuiApp {
     }
 
     pub(super) fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
+        self.state.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(rec) = self.recorder.take() {
             let _ = rec.stop();
         }
@@ -491,11 +511,21 @@ impl GuiApp {
             changed = true;
             match msg {
                 WorkerMsg::Robux(result) => self.state.robux.feed.finish(result, robux::now_secs()),
-                WorkerMsg::Integrations(gen, info) if gen == self.integ_gen => self.integ = info,
+                WorkerMsg::Integrations(gen, info) if gen == self.integ_gen => {
+                    self.integ = info;
+                    #[cfg(unix)]
+                    { self.state.pending_restore = crate::boost::linux::journal().exists(); }
+                }
                 WorkerMsg::Gaming(gen, eco) if gen == self.gaming_gen => self.gaming = eco,
                 WorkerMsg::SysOutput(gen, txt) if gen == self.sys_gen => {
                     self.state.sys_busy = false;
                     self.state.sys_output = txt;
+                }
+                WorkerMsg::BenchHistory(result) => {
+                    self.state.bench_history_error = result.is_err();
+                    if let Ok(entries) = result {
+                        self.state.bench_history = entries;
+                    }
                 }
                 WorkerMsg::BenchStep(id) => self.state.bench_running = Some(id),
                 WorkerMsg::Bench(res, done) => {
@@ -640,6 +670,7 @@ impl GuiApp {
             }
         }
 
+        self.last_paint=Instant::now();
         if buffer.present().is_err() {
             self.recreate_surface();
             if !self.surface_recovery_attempted {
@@ -789,6 +820,12 @@ impl ApplicationHandler for GuiApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        if matches!(&event,WindowEvent::MouseInput{..}|WindowEvent::CursorMoved{..}
+            |WindowEvent::MouseWheel{..}|WindowEvent::KeyboardInput{..}|WindowEvent::Focused(true)) {
+            let idle=self.last_input.elapsed()>=Duration::from_secs(12);
+            self.last_input=Instant::now();
+            if idle {self.request_redraw();}
+        }
         match event {
             WindowEvent::CloseRequested => self.shutdown(event_loop),
             WindowEvent::Resized(new_size) => {
@@ -815,6 +852,8 @@ impl ApplicationHandler for GuiApp {
                 }
             }
             WindowEvent::Focused(focused) => {
+                self.focused=focused;
+                if focused { self.request_redraw(); }
                 if focused {
                     let (size, is_min) = self
                         .window
@@ -965,7 +1004,12 @@ impl ApplicationHandler for GuiApp {
                 need_redraw = true;
             }
         }
-        let poll = self.cfg.poll_interval();
+        let poll = sampling_period(
+            self.cfg.poll_interval(),
+            visible,
+            self.recorder.is_some() || self.state.bench_running.is_some(),
+            self.cfg.alerts_enabled,
+        );
         if self.last_tick.elapsed() >= poll {
             self.last_tick = Instant::now();
             self.frame = self.engine.collect(&mut self.history);
@@ -984,10 +1028,25 @@ impl ApplicationHandler for GuiApp {
                     self.procs = self.proc_scanner.scan();
                 }
                 if self.state.page == Page::Diagnostics {
+                    self.state.pressure = crate::diagnostics::Pressure::read();
                     self.state.hwmon_sensors = read_hwmon_sensors(self.cfg.temp_unit, &self.frame);
                 }
             }
-            need_redraw = true;
+            // Keep recording the configured sample rate. Let live charts and the HUD
+            // remain responsive even on a secondary display.
+            let cooldown = if self.state.mini_hud || self.state.page == Page::Monitor
+                || self.state.bench_running.is_some() || self.recorder.is_some() {
+                Duration::ZERO
+            } else if !self.focused {
+                Duration::from_secs(8)
+            } else if self.state.page==Page::Overview && poll==Duration::from_secs(1)
+                && quiet_overview(&self.frame,self.last_input.elapsed()) {
+                // Leave headroom for frame time and timer jitter between two 1 Hz samples.
+                Duration::from_millis(1800)
+            } else {
+                Duration::ZERO
+            };
+            need_redraw |= self.last_paint.elapsed() >= cooldown;
         }
         if need_redraw && visible {
             self.request_redraw();
@@ -1005,6 +1064,46 @@ impl ApplicationHandler for GuiApp {
         };
         event_loop.set_control_flow(ControlFlow::WaitUntil(wake.min(next)));
     }
+}
+
+fn quiet_overview(frame:&TelemetryFrame, idle:Duration)->bool {
+    idle>=Duration::from_secs(12)
+        && frame.cpu.total_load < 15.
+        && !frame.cpu.cores.iter().any(|c|c.load_pct>=90.)
+        && !frame.gpu.load_pct.is_some_and(|v|v>=15.)
+        && !frame.cpu.temp_c.is_some_and(|v|v>=80.)
+        && !frame.gpu.temp_c.is_some_and(|v|v>=80.)
+}
+
+#[test]
+fn overview_keeps_full_rate_on_interaction_load_or_heat(){
+    let mut f=TelemetryFrame::default();
+    let idle=Duration::from_secs(20);
+    assert!(!quiet_overview(&f,Duration::from_secs(2)));
+    assert!(quiet_overview(&f,idle));
+    f.cpu.temp_c=Some(82.);
+    assert!(!quiet_overview(&f,idle));
+    f.cpu.temp_c=None;
+    f.gpu.load_pct=Some(75.);
+    assert!(!quiet_overview(&f,idle));
+}
+
+// Background collection keeps alerts alive. Never thin an explicit recording or a test.
+fn sampling_period(configured: Duration, visible: bool, capturing: bool, alerts: bool) -> Duration {
+    if visible || capturing {
+        configured
+    } else {
+        configured.max(Duration::from_secs(if alerts { 2 } else { 10 }))
+    }
+}
+
+#[test]
+fn sampling_preserves_requested_cadence_during_capture() {
+    let fast = Duration::from_millis(250);
+    assert_eq!(sampling_period(fast, true, false, false), fast);
+    assert_eq!(sampling_period(fast, false, true, true), fast);
+    assert_eq!(sampling_period(fast, false, false, true).as_secs(), 2);
+    assert_eq!(sampling_period(fast, false, false, false).as_secs(), 10);
 }
 
 pub fn run_gui(cfg: AppConfig, page: Page, start_hud: bool) {
@@ -1054,7 +1153,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_sidebar_and_hud_have_zero_hitbox_overlaps_across_sizes() {
+    fn tools_settings_sidebar_and_hud_have_zero_hitbox_overlaps_across_sizes() {
         let mut fonts = FontAtlas::load_system();
         let mut backdrop = GlassBackdrop::default();
         let frame = TelemetryFrame::default();
@@ -1077,7 +1176,20 @@ mod tests {
                     ..AppUiState::default()
                 };
 
-                for pass in 0..2 {
+                for pass in 0..6 {
+                    match pass {
+                        2 => state.page = Page::Benchmarks,
+                        3 => state.efficiency = Some(crate::benchmarks::BenchId::CpuSingle),
+                        4 => state.page = Page::Performance,
+                        5 => {
+                            state.page = Page::Gaming;
+                            #[cfg(unix)]
+                            { state.editor = Some(crate::sessions::Editor {
+                                id:1,name:String::from("Test"),rule:Default::default(),history:vec![]
+                            }); }
+                        }
+                        _ => (),
+                    }
                     let mut pixmap = Pixmap::new(w, h).expect("pixmap");
                     let mut hitboxes = Vec::with_capacity(160);
                     let mut chart_rects = Vec::with_capacity(8);

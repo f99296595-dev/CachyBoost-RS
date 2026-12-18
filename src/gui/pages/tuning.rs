@@ -7,7 +7,7 @@ use crate::gui::actions::Action;
 use crate::gui::canvas::{ButtonStyle, UiCanvas, UiRect};
 use crate::gui::state::{AppUiState, Page, RenderCtx, SystemTab};
 
-pub fn render_performance(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_>) {
+pub fn render_performance(c: &mut UiCanvas<'_>, area: UiRect, state: &AppUiState, ctx: &RenderCtx<'_>) {
     let p = c.palette;
     let cfg = ctx.cfg;
     let integ = ctx.integ;
@@ -17,7 +17,11 @@ pub fn render_performance(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_
     // Safe Monitoring Mode banner
     let sm = UiRect::new(area.x, area.y, area.w, 64.0);
     c.draw_card(sm, false);
-    let sm_col = if cfg.safe_mode { p.accent_secondary } else { p.status_warn };
+    let sm_col = if cfg.safe_mode {
+        p.accent_secondary
+    } else {
+        p.status_warn
+    };
     c.draw_lock(sm.x + 16.0, sm.y + 13.0, cfg.safe_mode, sm_col);
     let sm_title = if cfg.safe_mode {
         ctx.tr(
@@ -61,7 +65,62 @@ pub fn render_performance(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_
         Some(Action::ToggleSafeMode),
     );
 
-    let r2_y = sm.y + sm.h + gap;
+    let strip = UiRect::new(area.x, sm.y + sm.h + 6.0, area.w, 44.0);
+    let (pick, why) = crate::boost::suggestion(ctx.frame, lang);
+    let mut line = format!(
+        "Smart Boost   ·   {}   /   {}   ·   {}",
+        pick.label(lang),
+        why,
+        crate::boost::reason(pick, lang)
+    );
+    #[cfg(unix)]
+    if !integ.tuned_active||!integ.available.contains(&pick) {
+        line=ctx.tr("Smart Boost · TuneD or the suggested profile is unavailable","Smart Boost · служба TuneD или предложенный профиль недоступны").into();
+    }
+    if let Some(target) = state.preview {
+        line = format!(
+            "{}   ·   {} → {}   /   {}",
+            if cfg!(windows) { "Power plan" } else { "TuneD" },
+            integ.tuned_profile,
+            target.tuned_name(),
+            crate::boost::reason(target, lang)
+        );
+        c.draw_button(
+            UiRect::new(strip.x + strip.w - 152.0, strip.y + 5.0, 152.0, 32.0),
+            ctx.tr("Confirm", "Подтвердить"),
+            ButtonStyle::primary_if(!cfg.safe_mode),
+            Some(Action::ConfirmTuned),
+        );
+    }
+    #[cfg(unix)]
+    if state.pending_restore {
+        line = ctx
+            .tr(
+                "Smart Boost · Saved profile available. Unlock to restore.",
+                "Smart Boost · Исходный профиль сохранён. Разблокируйте для отката.",
+            )
+            .into();
+        c.draw_button(
+            UiRect::new(strip.x + strip.w - 152.0, strip.y + 5.0, 152.0, 32.0),
+            ctx.tr("Restore", "Восстановить"),
+            ButtonStyle::primary_if(!cfg.safe_mode),
+            Some(Action::RestoreTuned),
+        );
+    }
+    c.draw_text_clipped(
+        &line,
+        (strip.x + 4.0, strip.y + 13.0),
+        12.5,
+        true,
+        p.text_primary,
+        strip.w
+            - if state.pending_restore || state.preview.is_some() {
+                162.0
+            } else {
+                6.0
+            },
+    );
+    let r2_y = strip.y + strip.h + 4.0;
     let r2_h = 164.0;
     let half_w = (area.w - gap) * 0.5;
 
@@ -70,7 +129,10 @@ pub fn render_performance(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_
     c.draw_card(td, false);
     c.draw_text(
         if cfg!(windows) {
-            ctx.tr("Windows Power Plans (powercfg)", "Схемы питания Windows (powercfg)")
+            ctx.tr(
+                "Windows Power Plans (powercfg)",
+                "Схемы питания Windows (powercfg)",
+            )
         } else {
             "TuneD Power Profiles"
         },
@@ -99,17 +161,25 @@ pub fn render_performance(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_
     for (i, prof) in TunedProfile::ALL.iter().enumerate() {
         let bx = td.x + 16.0 + (bw + 10.0) * (i % 2) as f32;
         let by = td.y + 66.0 + 42.0 * (i / 2) as f32;
-        let is_cur = active_low.contains(prof.tuned_name())
-            || (cfg!(windows) && match prof {
-                TunedProfile::PowerSaver => active_low.contains("экономия"),
-                TunedProfile::Balanced => active_low.contains("сбалансирован"),
-                TunedProfile::Performance => active_low.contains("высокая производит"),
-                TunedProfile::Gaming => active_low.contains("максимальная производит"),
-            });
+        #[cfg(unix)]
+        let supported = integ.available.contains(prof) && !state.pending_restore;
+        #[cfg(windows)]
+        let supported = true;
+        let is_cur = active_low == prof.tuned_name()
+            || (cfg!(windows)
+                && match prof {
+                    TunedProfile::PowerSaver => active_low.contains("экономия"),
+                    TunedProfile::Balanced => active_low.contains("сбалансирован"),
+                    TunedProfile::Performance => active_low.contains("высокая производит"),
+                    TunedProfile::Gaming => active_low.contains("максимальная производит"),
+                });
         c.draw_button(
             UiRect::new(bx, by, bw, 34.0),
             prof.label(lang),
-            ButtonStyle::toggle_if(is_cur, !cfg.safe_mode && integ.tuned_active),
+            ButtonStyle::toggle_if(
+                is_cur || state.preview == Some(*prof),
+                supported && !cfg.safe_mode && integ.tuned_active,
+            ),
             Some(Action::ApplyTuned(*prof)),
         );
     }
@@ -169,7 +239,14 @@ pub fn render_performance(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_
             Some(Action::SwitchScx("win_settings_game".into())),
         );
     } else {
-        c.draw_text("CachyOS sched_ext (scxctl)", scx.x + 16.0, scx.y + 12.0, 14.0, true, p.text_primary);
+        c.draw_text(
+            "CachyOS sched_ext (scxctl)",
+            scx.x + 16.0,
+            scx.y + 12.0,
+            14.0,
+            true,
+            p.text_primary,
+        );
         c.draw_text(
             &format!(
                 "{}: {}  ·  Kernel: {}",
@@ -206,9 +283,15 @@ pub fn render_performance(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_
     c.draw_card(kde, false);
     c.draw_text(
         if cfg!(windows) {
-            ctx.tr("Windows Display Refresh Rate (Win32)", "Частота экрана Windows (Win32)")
+            ctx.tr(
+                "Windows Display Refresh Rate (Win32)",
+                "Частота экрана Windows (Win32)",
+            )
         } else {
-            ctx.tr("KDE Plasma Display (kscreen-doctor)", "Дисплей KDE Plasma (kscreen-doctor)")
+            ctx.tr(
+                "KDE Plasma Display (kscreen-doctor)",
+                "Дисплей KDE Plasma (kscreen-doctor)",
+            )
         },
         kde.x + 16.0,
         kde.y + 12.0,
@@ -218,7 +301,10 @@ pub fn render_performance(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_
     );
     if let Some(ref disp) = integ.display {
         c.draw_text(
-            &format!("{}  ·  {}x{}  ·  {:.0} Hz", disp.name, disp.width, disp.height, disp.current_hz),
+            &format!(
+                "{}  ·  {}x{}  ·  {:.0} Hz",
+                disp.name, disp.width, disp.height, disp.current_hz
+            ),
             kde.x + 16.0,
             kde.y + 40.0,
             13.0,
@@ -237,19 +323,23 @@ pub fn render_performance(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_
             p.text_muted,
         );
         let mut mx = kde.x + 16.0;
+        let step = ((kde.w - 24.0) / disp.modes.len().max(1) as f32).min(106.);
         for (mid, hz) in &disp.modes {
             c.draw_button(
-                UiRect::new(mx, kde.y + 92.0, 96.0, 36.0),
+                UiRect::new(mx, kde.y + 88.0, step-8., 32.0),
                 &format!("{:.0} Hz", hz),
                 ButtonStyle::toggle(*mid == disp.current_mode_id),
                 Some(Action::SetDisplayMode(disp.name.clone(), mid.clone())),
             );
-            mx += 106.0;
+            mx += step;
         }
     } else {
         c.draw_text(
             if cfg!(windows) {
-                ctx.tr("No switchable display modes reported.", "Режимы дисплея не обнаружены.")
+                ctx.tr(
+                    "No switchable display modes reported.",
+                    "Режимы дисплея не обнаружены.",
+                )
             } else {
                 ctx.tr("kscreen-doctor not detected.", "kscreen-doctor не найден.")
             },
@@ -283,7 +373,11 @@ pub fn render_performance(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_
     );
     let mut ey = ext.y + 44.0;
     let lstat = if cfg!(windows) {
-        if integ.lactd_active { "GPU Suite Detected" } else { "Task Manager" }
+        if integ.lactd_active {
+            "GPU Suite Detected"
+        } else {
+            "Task Manager"
+        }
     } else if integ.lactd_active {
         "lactd: active"
     } else if integ.lact_installed {
@@ -291,8 +385,19 @@ pub fn render_performance(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_
     } else {
         "not installed"
     };
-    let gpu_tool_lbl = if cfg!(windows) { "GPU / System Tool" } else { "LACT GPU Control" };
-    c.draw_text(&format!("{}:  {}", gpu_tool_lbl, lstat), ext.x + 16.0, ey, 12.0, false, p.text_primary);
+    let gpu_tool_lbl = if cfg!(windows) {
+        "GPU / System Tool"
+    } else {
+        "LACT GPU Control"
+    };
+    c.draw_text(
+        &format!("{}:  {}", gpu_tool_lbl, lstat),
+        ext.x + 16.0,
+        ey,
+        12.0,
+        false,
+        p.text_primary,
+    );
     if integ.lact_installed {
         c.draw_button(
             UiRect::new(ext.x + ext.w - 134.0, ey - 6.0, 118.0, 28.0),
@@ -305,14 +410,26 @@ pub fn render_performance(c: &mut UiCanvas<'_>, area: UiRect, ctx: &RenderCtx<'_
     c.draw_text(
         &format!(
             "{}:  {}",
-            if cfg!(windows) { "Windows Game Mode" } else { "ananicy-cpp Auto-Nice" },
-            if integ.ananicy_active { "active" } else { "inactive" },
+            if cfg!(windows) {
+                "Windows Game Mode"
+            } else {
+                "ananicy-cpp Auto-Nice"
+            },
+            if integ.ananicy_active {
+                "active"
+            } else {
+                "inactive"
+            },
         ),
         ext.x + 16.0,
         ey,
         12.0,
         false,
-        if integ.ananicy_active { p.accent_secondary } else { p.text_muted },
+        if integ.ananicy_active {
+            p.accent_secondary
+        } else {
+            p.text_muted
+        },
     );
     ey += 36.0;
     c.draw_button(

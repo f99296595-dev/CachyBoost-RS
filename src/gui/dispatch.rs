@@ -12,7 +12,7 @@ use crate::benchmarks::BenchId;
 use crate::config::{MIN_WIN_H, MIN_WIN_W};
 use crate::desktop::{install_desktop_entry, is_desktop_installed, uninstall_desktop_entry};
 use crate::gaming::{build_launch_command, copy_to_clipboard, write_mangohud_preset};
-use crate::integrations::{apply_tuned_profile, launch_lact, set_display_mode, switch_scx};
+use crate::integrations::{ launch_lact, set_display_mode, switch_scx};
 use crate::processes::{aggregate_by_app, group_members, lower_priority_pid, terminate_pid};
 use crate::recorder::{inspect_proc_detail, read_hwmon_sensors, TelemetryRecorder};
 use crate::system_tools::{build_spec_card, export_diagnostics_report, SystemTopic};
@@ -69,6 +69,7 @@ impl GuiApp {
                 self.state.fun.note_user_temp_unit(unit);
                 self.save_config();
                 if self.state.page == Page::Diagnostics {
+                    self.state.pressure = crate::diagnostics::Pressure::read();
                     self.state.hwmon_sensors = read_hwmon_sensors(unit, &self.frame);
                 }
             }
@@ -78,6 +79,7 @@ impl GuiApp {
                 self.save_config();
             }
             Action::ToggleSafeMode => {
+                self.state.preview = None;
                 self.cfg.safe_mode = !self.cfg.safe_mode;
                 let msg = if self.cfg.safe_mode {
                     self.cfg.tr("Safe Monitoring Mode enabled", "Безопасный режим включён")
@@ -120,12 +122,28 @@ impl GuiApp {
             }
             // Performance & Integrations
             Action::ApplyTuned(prof) => {
-                if self.cfg.safe_mode {
-                    return;
-                }
+                if !self.cfg.safe_mode { self.state.preview = Some(prof); }
+            }
+            #[cfg(unix)]
+            Action::RestoreTuned => {
+                if self.cfg.safe_mode { return; }
+                self.state.preview = None;
+                let tx=self.tx.clone();
+                let ok=self.cfg.tr("Profile restored","Профиль восстановлен").to_owned();
+                thread::spawn(move || {
+                    let msg=crate::boost::linux::Change::begin(None).map(|_|ok).unwrap_or_else(|e|e);
+                    let _=tx.send(WorkerMsg::Toast(msg,true));
+                });
+            }
+            Action::ConfirmTuned => {
+                if self.cfg.safe_mode { return; }
+                let Some(prof)=self.state.preview.take() else { return };
                 let tx = self.tx.clone();
                 thread::spawn(move || {
-                    let msg = apply_tuned_profile(prof).unwrap_or_else(|e| e);
+                    #[cfg(unix)]
+                    let msg=crate::boost::linux::Change::begin(Some(prof)).map(|_|format!("TuneD → {}",prof.tuned_name())).unwrap_or_else(|e|e);
+                    #[cfg(windows)]
+                    let msg = crate::integrations::apply_tuned_profile(prof).unwrap_or_else(|e| e);
                     let _ = tx.send(WorkerMsg::Toast(msg, true));
                 });
             }
@@ -197,6 +215,10 @@ impl GuiApp {
                 }
                 Err(e) => self.set_toast(e),
             },
+            #[cfg(unix)]
+            Action::GameRule(a) => {
+                if let Err(e)=super::pages::gaming::edit_rule(self,a){self.set_toast(e);}
+            }
             Action::RefreshGaming => {
                 self.spawn_probe_gaming();
                 self.set_toast(
@@ -238,8 +260,21 @@ impl GuiApp {
                 }
             }
             // Benchmarks & Exports
-            Action::RunBench(id) => self.run_single_bench(id),
-            Action::RunBenchAll => self.run_all_benchmarks(),
+            Action::RunBench(id) => self.run_benchmarks(vec![id]),
+            Action::CancelBench => self.state.cancel.store(true, std::sync::atomic::Ordering::Relaxed),
+            Action::Efficiency(id) => self.state.efficiency=id,
+            Action::RunBenchAll => self.run_benchmarks(BenchId::ALL.to_vec()),
+            Action::ExportBench { csv } => {
+                let history = self.state.bench_history.clone();
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let msg = match crate::bench_history::export(&history, csv) {
+                        Ok(path) => path.display().to_string(),
+                        Err(e) => e,
+                    };
+                    let _ = tx.send(WorkerMsg::Toast(msg, false));
+                });
+            }
             Action::CopyBenchResults => self.copy_bench_results(),
             Action::SelectChartWindow(win) => {
                 self.cfg.chart_window = win;
@@ -414,6 +449,11 @@ impl GuiApp {
         if page != Page::Monitor {
             self.state.paused_monitor = None;
         }
+        self.state.preview=None;
+        #[cfg(unix)]
+        if page!=Page::Gaming {self.state.editor=None;}
+        #[cfg(unix)]
+        if page==Page::Performance {self.state.pending_restore=crate::boost::linux::journal().exists();}
         self.state.page = page;
         match page {
             Page::Processes if self.procs.is_empty() => {
@@ -428,7 +468,9 @@ impl GuiApp {
             Page::System if self.state.sys_output.is_empty() && !self.state.sys_busy => {
                 self.spawn_sys_topic(SystemTopic::Startup, false);
             }
+            Page::Benchmarks => self.state.load_bench_history(),
             Page::Diagnostics => {
+                self.state.pressure = crate::diagnostics::Pressure::read();
                 self.state.hwmon_sensors = read_hwmon_sensors(self.cfg.temp_unit, &self.frame);
             }
             _ => {}
@@ -486,39 +528,44 @@ impl GuiApp {
         self.procs = self.proc_scanner.scan();
     }
 
-    fn run_single_bench(&mut self, id: BenchId) {
-        if self.state.bench_running.is_some() {
+    fn run_benchmarks(&mut self, tests: Vec<BenchId>) {
+        if self.state.bench_running.is_some() || tests.is_empty() {
             return;
         }
-        self.state.bench_running = Some(id);
+        self.state.bench_running = tests.first().copied();
+        let profile = self.frame.system.active_profile.clone();
+        let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.state.cancel=cancel.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let _ = tx.send(WorkerMsg::Bench(id.run(), true));
-        });
-    }
-
-    fn run_all_benchmarks(&mut self) {
-        if self.state.bench_running.is_some() {
-            return;
-        }
-        self.state.bench_running = Some(BenchId::CpuSingle);
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let last = BenchId::ALL.len() - 1;
-            for (i, id) in BenchId::ALL.iter().enumerate() {
-                if i > 0 {
-                    let _ = tx.send(WorkerMsg::BenchStep(*id));
+            let last = tests.len() - 1;
+            for (i, id) in tests.into_iter().enumerate() {
+                if i > 0 && tx.send(WorkerMsg::BenchStep(id)).is_err() {
+                    break;
                 }
-                let _ = tx.send(WorkerMsg::Bench(id.run(), i == last));
+                #[cfg(target_os="linux")]
+                let profile=crate::sysfs::read_text_once("/etc/tuned/active_profile").unwrap_or_else(||profile.clone());
+                let (result,sensors)=crate::lab::measure(id,&cancel);
+                if let Some(mut entry) = crate::bench_history::Entry::from_result(&result, &profile) {
+                    entry.sensors=sensors;
+                    let history = crate::bench_history::append(entry);
+                    let _ = tx.send(WorkerMsg::BenchHistory(history));
+                }
+                let done=i==last||cancel.load(std::sync::atomic::Ordering::Relaxed);
+                if tx.send(WorkerMsg::Bench(result, done)).is_err() || done {
+                    break;
+                }
             }
         });
     }
 
     fn copy_bench_results(&mut self) {
         let mut lines = vec![format!("=== CachyBoost-RS Benchmarks ({}) ===", self.frame.cpu.model)];
-        for id in BenchId::ALL {
+        for &id in BenchId::ALL {
             if let Some(r) = self.state.bench_results.get(&id) {
                 lines.push(format!("{:<12} {:<24} ({})", id.key(), r.score, r.detail));
+            } else if let Some(saved) = self.state.bench_history.iter().rev().find(|e| e.id == id) {
+                lines.push(format!("{:<12} {:<24} ({})", id.key(), saved.score(), saved.profile));
             }
         }
         match copy_to_clipboard(&lines.join("\n")) {

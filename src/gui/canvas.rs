@@ -396,7 +396,9 @@ impl<'a> UiCanvas<'a> {
             let border = if hov { p.accent_primary } else { p.border };
             self.stroke_rounded_rect(r, rad, border, 1.0);
         } else {
-            let shadow = UiRect::new(r.x, r.y + 2.0, r.w, r.h);
+            // All but the bottom rim is covered by the opaque card.
+            let shadow_h = r.h.min(rad * 2.0 + 4.0);
+            let shadow = UiRect::new(r.x, r.y + r.h - shadow_h + 2.0, r.w, shadow_h);
             self.fill_rounded_rect(
                 shadow,
                 rad,

@@ -64,6 +64,7 @@ pub struct HistoryStore {
     times: Ring<Instant>,
     pub cpu_load: RingChannel,
     pub cpu_temp: RingChannel,
+    pub cpu_clock: RingChannel,
     pub gpu_load: RingChannel,
     pub gpu_temp: RingChannel,
     pub gpu_vram: RingChannel,
@@ -93,6 +94,7 @@ impl HistoryStore {
         };
         self.times.push(now);
         self.cpu_load.push(frame.cpu.total_load);
+        self.cpu_clock.push(frame.cpu.avg_freq_mhz.unwrap_or(f32::NAN));
         self.cpu_temp.push(frame.cpu.temp_c.unwrap_or(f32::NAN));
         self.gpu_load.push(gpu.load_pct.unwrap_or(f32::NAN));
         self.gpu_temp.push(gpu.temp_c.unwrap_or(f32::NAN));

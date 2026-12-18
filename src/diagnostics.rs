@@ -45,8 +45,8 @@ fn check_cpu_thermals(frame: &TelemetryFrame, cfg: &AppConfig) -> Option<DiagFin
         (
             Severity::Crit,
             cfg.tr(
-                "Near thermal throttling: check cooling or switch to Balanced/Power Saver.",
-                "Троттлинг рядом: проверьте кулер/термопасту или снизьте профиль TuneD.",
+                "High temperature. Check cooling and clocks under comparable load.",
+                "Проверьте охлаждение и частоту при сопоставимой нагрузке.",
             ),
         )
     } else if temp >= 82.0 {
@@ -106,7 +106,11 @@ fn check_gpu_thermals(frame: &TelemetryFrame, cfg: &AppConfig) -> Option<DiagFin
     Some(DiagFinding {
         severity,
         title: cfg.tr("GPU Thermals", "Температура GPU").into(),
-        summary: format!("{} ({})", fmt_temp(Some(temp), cfg.temp_unit), frame.gpu.driver),
+        summary: format!(
+            "{} ({})",
+            fmt_temp(Some(temp), cfg.temp_unit),
+            frame.gpu.driver
+        ),
         recommendation: rec.into(),
     })
 }
@@ -140,7 +144,10 @@ fn check_memory(frame: &TelemetryFrame, cfg: &AppConfig) -> DiagFinding {
     DiagFinding {
         severity,
         title: if cfg!(windows) {
-            cfg.tr("Memory & Pagefile Pressure", "Оперативная память и файл подкачки")
+            cfg.tr(
+                "Memory & Pagefile Pressure",
+                "Оперативная память и файл подкачки",
+            )
         } else {
             cfg.tr("Memory & ZRAM Pressure", "Оперативная память и ZRAM")
         }
@@ -219,8 +226,13 @@ fn check_scheduler(frame: &TelemetryFrame, cfg: &AppConfig) -> DiagFinding {
 
     DiagFinding {
         severity: Severity::Ok,
-        title: cfg.tr("CachyOS Kernel Scheduler", "Планировщик ядра CachyOS").into(),
-        summary: format!("{} · {} / {}", frame.cpu.sched_ext, frame.cpu.governor, frame.cpu.epp),
+        title: cfg
+            .tr("CachyOS Kernel Scheduler", "Планировщик ядра CachyOS")
+            .into(),
+        summary: format!(
+            "{} · {} / {}",
+            frame.cpu.sched_ext, frame.cpu.governor, frame.cpu.epp
+        ),
         recommendation: rec.into(),
     }
 }
@@ -260,7 +272,9 @@ fn check_battery(frame: &TelemetryFrame, cfg: &AppConfig) -> Option<DiagFinding>
 fn check_footprint(frame: &TelemetryFrame, cfg: &AppConfig) -> DiagFinding {
     DiagFinding {
         severity: Severity::Ok,
-        title: cfg.tr("CachyBoost-RS Footprint", "Потребление CachyBoost-RS").into(),
+        title: cfg
+            .tr("CachyBoost-RS Footprint", "Потребление CachyBoost-RS")
+            .into(),
         summary: format!("{:.1} MiB RSS", frame.self_rss_mib),
         recommendation: cfg
             .tr(
@@ -269,4 +283,169 @@ fn check_footprint(frame: &TelemetryFrame, cfg: &AppConfig) -> DiagFinding {
             )
             .into(),
     }
+}
+
+/// Linux PSI "some": share of time at least one task was stalled, averaged over 10s.
+#[derive(Clone, Copy, Default)]
+pub struct Pressure([Option<f32>; 3]);
+
+impl Pressure {
+    pub fn read() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self(["cpu", "memory", "io"].map(|resource| {
+                let text = std::fs::read_to_string(format!("/proc/pressure/{resource}")).ok()?;
+                parse_pressure(&text)
+            }))
+        }
+        #[cfg(not(target_os = "linux"))]
+        Self::default()
+    }
+
+    pub fn summary(self) -> String {
+        ["CPU", "RAM", "I/O"]
+            .into_iter()
+            .zip(self.0)
+            .map(|(key, value)| match value {
+                Some(x) => format!("{key} {x:.2}%"),
+                None => format!("{key} N/A"),
+            })
+            .collect::<Vec<_>>()
+            .join("   ·   ")
+    }
+
+    pub fn advice(self, cfg: &AppConfig) -> (bool, String) {
+        let strongest = self
+            .0
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, v)| Some((i, v.filter(|x| *x >= 5.0)?)))
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((index, value)) = strongest else {
+            return (
+                false,
+                if self.0.contains(&None) {
+                    cfg.tr("Incomplete PSI data", "Часть данных PSI недоступна")
+                } else {
+                    cfg.tr("No significant stalls", "Существенных задержек нет")
+                }
+                .into(),
+            );
+        };
+        let tip = match index {
+            0 => cfg.tr(
+                "CPU: check competing processes",
+                "CPU: проверьте фоновые процессы",
+            ),
+            1 => cfg.tr("RAM: inspect swap activity", "RAM: проверьте подкачку"),
+            _ => cfg.tr(
+                "I/O: check disk transfers",
+                "I/O: проверьте операции с диском",
+            ),
+        };
+        let confidence = if value >= 15.0 {
+            cfg.tr("high signal", "сильный сигнал")
+        } else {
+            cfg.tr("moderate signal", "умеренный сигнал")
+        };
+        (true, format!("{tip} · {confidence}"))
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn parse_pressure(raw: &str) -> Option<f32> {
+    let line = raw.lines().find(|line| line.starts_with("some "))?;
+    let value = line
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("avg10="))?;
+    value.parse().ok().filter(|v| (0.0..=100.0).contains(v))
+}
+
+#[test]
+fn pressure_uses_some_avg10_and_validates_missing_measurements() {
+    assert_eq!(
+        parse_pressure("full avg10=9\nsome avg60=2 avg10=0.25"),
+        Some(0.25)
+    );
+    for raw in [
+        "",
+        "full avg10=7",
+        "some avg10=nan",
+        "some avg10=101",
+        "some avg10=-1",
+    ] {
+        assert_eq!(parse_pressure(raw), None);
+    }
+    let cfg = AppConfig::default();
+    assert!(!Pressure::default().advice(&cfg).0);
+    assert!(Pressure([Some(6.0), None, Some(15.0)])
+        .advice(&cfg)
+        .1
+        .contains("I/O"));
+}
+
+/// A correlation, never a firmware-limit assertion. Require continuous high
+/// utilization and at least 3s of baseline followed by 3s of hotter samples.
+pub fn possible_throttling(h: &crate::ring_buffer::HistoryStore) -> bool {
+    let w = h.window(crate::config::ChartWindow::ALL[0]);
+    let mut baseline = Vec::new();
+    let mut hot = Vec::new();
+    let mut prev = 0.;
+    for i in w.indices().rev() {
+        let age = w.age(i).as_secs_f32();
+        if age > 12. {
+            break;
+        }
+        if age - prev > 2.6 || h.cpu_load.get(i) < 80. {
+            return false;
+        }
+        prev = age;
+        let t = h.cpu_temp.get(i);
+        let clock = h.cpu_clock.get(i);
+        if !clock.is_finite() || clock <= 0. || !t.is_finite() {
+            return false;
+        }
+        if age <= 5. {
+            if t < 85. {
+                return false;
+            }
+            hot.push((age, clock, t));
+        } else {
+            baseline.push((age, clock, t));
+        }
+    }
+    let mean = |v: &[(f32, f32, f32)]| {
+        let n = v.len() as f32;
+        (
+            v.iter().map(|p| p.1).sum::<f32>() / n,
+            v.iter().map(|p| p.2).sum::<f32>() / n,
+        )
+    };
+    if [hot.as_slice(), baseline.as_slice()]
+        .iter()
+        .any(|v| v.len() < 3 || v[v.len() - 1].0 - v[0].0 < 3.)
+    {
+        return false;
+    }
+    let (a, t) = mean(&baseline);
+    let (b, u) = mean(&hot);
+    b <= a * 0.85 && u >= t + 3.
+}
+
+#[test]
+fn heat_signal_needs_load_temperature_and_clock_evidence() {
+    use std::time::{Duration, Instant};
+    let mut history = crate::ring_buffer::HistoryStore::default();
+    let mut f = TelemetryFrame::default();
+    let start = Instant::now();
+    for i in 0..=12 {
+        f.cpu.total_load = 90.;
+        f.cpu.temp_c = Some(if i < 7 { 80. } else { 89. });
+        f.cpu.avg_freq_mhz = Some(if i < 7 { 3500. } else { 2700. });
+        history.push(start + Duration::from_secs(i), &f);
+    }
+    assert!(possible_throttling(&history));
+    f.cpu.temp_c = None;
+    history.push(start + Duration::from_secs(13), &f);
+    assert!(!possible_throttling(&history));
 }

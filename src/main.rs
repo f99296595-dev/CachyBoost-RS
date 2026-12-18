@@ -9,7 +9,12 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod bench_history;
 mod benchmarks;
+mod boost;
+mod lab;
+#[cfg(unix)]
+mod sessions;
 mod config;
 mod desktop;
 mod diagnostics;
@@ -44,6 +49,7 @@ enum CliCommand {
     InstallDesktop,
     UninstallDesktop,
     Once,
+    Benchmark(benchmarks::BenchId),
     RefreshRobux,
     Tui,
     Gui {
@@ -71,6 +77,11 @@ fn parse_cli(args: &[String]) -> Result<(CliCommand, bool), String> {
     }
     if args.iter().any(|a| a == "--uninstall-desktop") {
         return Ok((CliCommand::UninstallDesktop, allow_root));
+    }
+    if args.iter().any(|a| a=="--benchmark") {
+        let key=arg_val(args,"--benchmark").ok_or("Missing benchmark key")?;
+        let id=benchmarks::BenchId::ALL.iter().find(|id|id.key()==key).ok_or("Unknown benchmark")?;
+        return Ok((CliCommand::Benchmark(*id),false));
     }
     if args.iter().any(|a| a == "--once") {
         return Ok((CliCommand::Once, allow_root));
@@ -134,6 +145,11 @@ fn attach_parent_console() {
 }
 
 fn main() {
+    #[cfg(unix)]
+    if env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--steam-session")){
+        let code=sessions::launch(env::args_os().skip(2).collect()).unwrap_or_else(|e|{eprintln!("{e}"); 1});
+        std::process::exit(code);
+    }
     let args: Vec<String> = env::args().skip(1).collect();
     let (cmd, allow_root) = match parse_cli(&args) {
         Ok(parsed) => parsed,
@@ -172,6 +188,16 @@ fn main() {
         CliCommand::InstallDesktop => run_or_exit(desktop::install_desktop_entry()),
         CliCommand::UninstallDesktop => run_or_exit(desktop::uninstall_desktop_entry()),
         CliCommand::Once => run_once(&cfg),
+        CliCommand::Benchmark(id) => {
+            let frame=TelemetryEngine::new().collect(&mut HistoryStore::default());
+            let (r,sensors)=lab::measure(id,&std::sync::atomic::AtomicBool::new(false));
+            let Some(mut entry)=bench_history::Entry::from_result(&r,&frame.system.active_profile) else {
+                eprintln!("{}",r.detail); std::process::exit(1)
+            };
+            entry.sensors=sensors;
+            println!("{} · {} · {:?}",id.key(),r.score,entry.sensors);
+            if let Err(e)=bench_history::append(entry) {eprintln!("{e}"); std::process::exit(1)}
+        }
         CliCommand::RefreshRobux => run_or_exit(
             robux::refresh()
                 .map(|data| format!("Robux prices updated · ECB {}", data.fx_date))
@@ -313,6 +339,7 @@ fn print_help() {
            cachyboost-rs --hud                 Launch compact borderless Floating Mini-HUD\n\
            cachyboost-rs --tui                 Launch ultra-light terminal UI (~2.5 MiB PSS)\n\
            cachyboost-rs --update-robux        Refresh the Robux price cache and exit\n\
+           cachyboost-rs --benchmark <key>     cpu_1t, cpu_mt, mem_stream, latency, storage, gpu (Linux)\n\
            cachyboost-rs --once                Print single live telemetry snapshot & exit\n\
            cachyboost-rs --install-desktop     {desk_desc}\n\
            cachyboost-rs --uninstall-desktop   Remove desktop/Start Menu shortcut\n\
